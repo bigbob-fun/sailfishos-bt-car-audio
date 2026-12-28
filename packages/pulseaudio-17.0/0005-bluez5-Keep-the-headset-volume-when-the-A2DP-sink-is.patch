@@ -1,0 +1,43 @@
+From 37f1e0a6e1f882ac12528d1ccfddbece3450a181 Mon Sep 17 00:00:00 2001
+From: bigbob <bigbob@localhost>
+Date: Sat, 19 Dec 2026 14:28:45 +0100
+Subject: [PATCH 5/5] [bluez5] Keep the headset volume when the A2DP sink is
+ re-created (droid backend)
+
+With the droid backend the bluez sink volume stays at 100 % and the
+peer's AVRCP absolute volume (MediaTransport1.Volume) is not applied to
+it. When the A2DP sink was re-created after a call (HFP -> A2DP),
+add_sink() called set_volume(), which pushed 100 % (127/127) to the
+headset: the music came back at full volume after every call.
+
+Do not push the sink volume to the peer in that case when the transport
+already has a valid volume: the volume set on the headset is kept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/modules/bluetooth/module-bluez5-device.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/modules/bluetooth/module-bluez5-device.c b/src/modules/bluetooth/module-bluez5-device.c
+index aa60312f3..5d918e6df 100644
+--- a/src/modules/bluetooth/module-bluez5-device.c
++++ b/src/modules/bluetooth/module-bluez5-device.c
+@@ -1804,7 +1804,14 @@ static int start_thread(struct userdata *u) {
+ 
+         pa_sink_put(u->sink);
+ 
+-        if (u->sink->set_volume)
++        /* With the droid backend the sink volume does not follow the peer's
++         * AVRCP absolute volume (stays 100%).  When the A2DP sink is re-created
++         * on a transport that already knows the peer volume (e.g. back from a
++         * HFP call), pushing the sink volume would send 127/127 to the headset
++         * and lose the volume the user set on it: keep the peer's volume. */
++        if (u->sink->set_volume &&
++            !(u->profile == PA_BLUETOOTH_PROFILE_A2DP_SINK && pa_bluetooth_droid_backend(u->discovery) &&
++              u->transport && u->transport->sink_volume != PA_VOLUME_INVALID))
+             u->sink->set_volume(u->sink);
+     }
+ 
+-- 
+2.50.1
+

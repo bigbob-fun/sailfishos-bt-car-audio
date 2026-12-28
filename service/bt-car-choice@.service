@@ -1,0 +1,6 @@
+[Unit]
+Description=Car chosen by hand (%i)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo %i > "${XDG_RUNTIME_DIR}/bt-car-choice"'

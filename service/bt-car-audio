@@ -1,0 +1,846 @@
+#!/bin/bash
+# bt-car-audio (bigbob.fun): Bluetooth audio rules for Sailfish OS, for a car kit and headsets.
+# - car first: music, video sound and calls move from the headset to the car, and back when the car leaves
+# - an automatic PLAY sent by a car or a headset is cancelled if the music was paused before
+# - volume kept for each device, position kept after a call
+# - two cars connected: the strongest signal is kept, the other one is blocked for a while
+# Settings (optional): ~defaultuser/.config/bt-car-audio.conf, see the README. Log: /var/log/bt-car-audio.log
+set -u
+export LC_ALL=C
+CONF=/home/defaultuser/.config/bt-car-audio.conf
+STATE_DIR=/var/lib/bt-car-audio; mkdir -p "${STATE_DIR}"
+CHOICE=/run/user/100000/bt-car-choice
+# The Bluetooth adapter BlueZ really uses (hci0 or hci1, depending on the phone)
+HCI=""
+until [ -n "${HCI}" ]; do
+  HCI=$(busctl tree org.bluez 2>/dev/null | grep -oE '/org/bluez/hci[0-9]+' | head -1); HCI=${HCI##*/}
+  [ -n "${HCI}" ] || sleep 5
+done
+PAENV="LC_ALL=C XDG_RUNTIME_DIR=/run/user/100000"
+UENV="XDG_RUNTIME_DIR=/run/user/100000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket"
+KEPT_GONE_DELAY=60; NEAR_TX=2; NEAR_MAX=90; NEAR_T0=0; KEPT_GONE_T0=0
+# An application records: VoIP call, voice recorder
+mic_busy(){ su defaultuser -c "env ${PAENV} pactl list short source-outputs" 2>/dev/null | grep -q .; }
+pa_streams(){ local t
+  for t in source-outputs sink-inputs; do
+    su defaultuser -c "env ${PAENV} pactl list ${t}" 2>/dev/null \
+      | awk -v t="${t%%-*}" -F' = ' '/^(Source Output|Sink Input) #/{if(n!="")printf "%s:%s/%s ",t,n,r; n="?";r="-"}
+          /application.name = /{gsub(/"/,"",$2);n=$2} /media.role = /{gsub(/"/,"",$2);r=$2} END{if(n!="")printf "%s:%s/%s ",t,n,r}'
+  done; }
+BLOCK_TIME=600; NOTIF_ID=0; LAST_PLAYING_IN_CAR=0; CARS_BEFORE=0
+CALL_BEFORE=0; CALL_MOVED=0; PLAY_BEFORE=""; PLAY_BEFORE_CALL=""
+PAUSE_WANTED=/run/bt-car-audio-pause-wanted
+USER_GROUPS=$(id -G defaultuser 2>/dev/null | tr ' ' ',')
+# Same as "su defaultuser -c" without a PAM session at each call (they cost a lot of CPU)
+su(){
+  if [ "${1:-}" = defaultuser ] && [ "${2:-}" = -c ] && [ -n "${USER_GROUPS}" ]; then
+    chroot --userspec=100000:100000 --groups="${USER_GROUPS}" --skip-chdir / \
+      env HOME=/home/defaultuser USER=defaultuser LOGNAME=defaultuser SHELL=/bin/bash /bin/bash -c "$3"
+  else command su "$@"; fi; }
+bt_link(){ local x; for x in /sys/class/bluetooth/${HCI}:*; do [ -e "${x}" ] && return 0; done; return 1; }
+bt_link_hci(){ hcitool -i "${HCI}" con 2>/dev/null | grep -q 'ACL'; }
+IDLE=0; SYSFS_OK=1
+WAKEF=/run/bt-car-audio-wake; HSO=0; HSO_MAX=30; LSIG=""
+: > "${WAKEF}"
+wake(){ echo x >> "${WAKEF}"; }
+link_sig(){ local x; LSIG=""; for x in /sys/class/bluetooth/${HCI}:*; do [ -e "${x}" ] && LSIG+="${x##*:} "; done; }
+watch_calls(){
+  local l
+  while :; do
+    env BT_CAR_AUDIO_WATCH=1 dbus-monitor --system "type='signal',sender='org.ofono',interface='org.ofono.VoiceCallManager'" "type='signal',sender='org.ofono',interface='org.ofono.VoiceCall'" 2>/dev/null | while read -r l; do
+      case "${l}" in signal*) wake ;; esac
+    done
+    sleep 2
+  done
+}
+# Optional: Wi-Fi scans for 3 min after the car has left
+wifi_rescan(){
+  awk 'tolower($1)=="wifi_scan_after_car"{v=tolower($2)} END{exit (v!="yes")}' "${CONF}" 2>/dev/null || return 0
+  local k
+  for k in $(seq 1 18); do
+    iw dev wlan0 link 2>/dev/null | grep -q 'SSID' && { log "Wi-Fi back after the car ($(( (k-1)*10 )) s of forced scans)"; return 0; }
+    timeout 15 busctl call net.connman /net/connman/technology/wifi net.connman.Technology Scan >/dev/null 2>&1
+    sleep 10
+  done
+  log "Wi-Fi: no network after 3 min of forced scans"
+}
+# Names of the open players (dbus-send: 5 times cheaper than "busctl list")
+mpris_names(){ su defaultuser -c "env ${UENV} dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames" 2>/dev/null | awk -F'"' -v p="org.mpris.MediaPlayer2.$1" 'index($2,p)==1{print $2}'; }
+player_name(){ mpris_names jolla-mediaplayer | head -1; }
+play_state(){ local n; n=$(player_name); [ -n "${n}" ] && su defaultuser -c "env ${UENV} busctl --user get-property ${n} /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player PlaybackStatus" 2>/dev/null | awk '{gsub(/"/,"",$2); print $2}'; }
+mpris(){ local n; n=$(player_name); [ -n "${n}" ] && su defaultuser -c "env ${UENV} busctl --user call ${n} /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player $1" >/dev/null 2>&1; }
+media_url(){ local n; n=$(player_name); [ -n "${n}" ] && su defaultuser -c "env ${UENV} busctl --user get-property ${n} /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Metadata" 2>/dev/null | grep -o '"xesam:url" s "[^"]*"' | head -1; }
+media_pos(){ local n; n=$(player_name); [ -n "${n}" ] && position "${n}"; }
+# State, position and track of the Media player in one call: sets SNAP_ST, LAST_POS and LAST_URL
+PNAME=""; SNAP_ST=""; SNAP_URL=""
+player_snapshot(){
+  local st pos url
+  SNAP_ST=""
+  [ -n "${PNAME}" ] || PNAME=$(player_name)
+  [ -n "${PNAME}" ] || return 1
+  { read -r st; read -r pos; read -r url; } < <(su defaultuser -c "env ${UENV} dbus-send --session --print-reply --dest=${PNAME} /org/mpris/MediaPlayer2 org.freedesktop.DBus.Properties.GetAll string:org.mpris.MediaPlayer2.Player" 2>/dev/null \
+    | awk '/string "(PlaybackStatus|Position|xesam:url)"/{split($0,k,"\""); key=k[2]; next}
+        key!="" && /variant/{v=$0; if (key=="Position") sub(/.*int64 /,"",v); else {sub(/^[^"]*"/,"",v); sub(/"[^"]*$/,"",v)} val[key]=v; key=""}
+        END{print val["PlaybackStatus"]; print val["Position"]; print val["xesam:url"]}')
+  [ -n "${st}" ] || { PNAME=""; return 1; }
+  SNAP_ST=${st}; [ "${st}" = Playing ] || return 0
+  LAST_POS=${pos:-0}
+  [ "${url}" = "${SNAP_URL}" ] || { LAST_URL=$(media_url); SNAP_URL=${url}; }
+}
+restore_position(){
+  local n u p d k
+  [ -n "${URL_BEFORE_CALL}" ] && [ "${POS_BEFORE_CALL:-0}" -gt 5000000 ] || return 0
+  n=$(player_name); [ -n "${n}" ] || return 0
+  for k in 1 2 3 4 5; do [ "$(play_state)" = Playing ] && break; sleep 1; done
+  u=$(media_url); p=$(media_pos)
+  [ "${u}" = "${URL_BEFORE_CALL}" ] || { log "position not restored: another track is playing"; return 0; }
+  [ -n "${p}" ] && [ "${p}" -lt $(( POS_BEFORE_CALL - 5000000 )) ] || return 0
+  d=$(( POS_BEFORE_CALL - p ))
+  su defaultuser -c "env ${UENV} busctl --user call ${n} /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Seek x ${d}" >/dev/null 2>&1
+  log "position restored after the call: $(( p / 1000000 )) s -> $(( POS_BEFORE_CALL / 1000000 )) s, now $(( $(media_pos) / 1000000 )) s"
+}
+URL_BEFORE_CALL=""; POS_BEFORE_CALL=0; LAST_URL=""; LAST_POS=0
+CARMUTE=/run/bt-car-audio-car-muted
+# The car output AND the headsets: the music can start in the headset before its stream is moved
+car_mute(){
+  local s k
+  if [ "$2" = 0 ]; then [ -e "${CARMUTE}" ] || return 0; s=$(cat "${CARMUTE}")
+  else s=$(su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | awk '$2 ~ /^bluez_sink\./{print $2}'); fi
+  [ -n "${s}" ] || return 1
+  # written first: an interrupted service unmutes them at its next start
+  [ "$2" = 1 ] && printf '%s\n' "${s}" > "${CARMUTE}"
+  for k in ${s}; do su defaultuser -c "env ${PAENV} pactl set-sink-mute ${k} $2" 2>/dev/null; done
+  if [ "$2" = 1 ]; then grep -q "^bluez_sink\.$1" "${CARMUTE}"; else rm -f "${CARMUTE}"; fi
+}
+mp_get(){ su defaultuser -c "env ${UENV} busctl --user get-property $1 /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player $2" 2>/dev/null; }
+mp_call(){ su defaultuser -c "env ${UENV} busctl --user call $1 /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player $2" >/dev/null 2>&1; }
+# Music after a call in the car: muted until the right position is back
+resume_after_call_car(){
+  local n st p u same=0 good=0 end muted=0 seeks=0 k
+  n=$(player_name); [ -n "${n}" ] || return 0
+  for k in 1 2 3 4 5 6; do car_mute "$1" 1 && { muted=1; break; }; sleep 0.5; done
+  [ "${muted}" = 1 ] && check_routing
+  u=$(mp_get "${n}" Metadata | grep -o '"xesam:url" s "[^"]*"' | head -1)
+  [ -n "${URL_BEFORE_CALL}" ] && [ "${POS_BEFORE_CALL:-0}" -gt 5000000 ] && [ "${u}" = "${URL_BEFORE_CALL}" ] && same=1
+  st=$(mp_get "${n}" PlaybackStatus | awk '{gsub(/"/,"",$2); print $2}')
+  if [ "${st}" != Playing ]; then
+    if [ "${same}" = 1 ]; then p=$(mp_get "${n}" Position | awk '{print $2}'); [ -n "${p}" ] && { mp_call "${n}" "Seek x $(( POS_BEFORE_CALL - p ))"; seeks=1; }; fi
+    rm -f "${PAUSE_WANTED}"; mp_call "${n}" Play; log "music resumed in the car after the call"
+  fi
+  end=$(( $(date +%s) + 8 ))
+  while [ "$(date +%s)" -lt "${end}" ]; do
+    [ "${muted}" = 1 ] || { car_mute "$1" 1 && muted=1; }
+    st=$(mp_get "${n}" PlaybackStatus | awk '{gsub(/"/,"",$2); print $2}')
+    if [ "${st}" = Playing ]; then
+      [ "${same}" = 1 ] || break
+      p=$(mp_get "${n}" Position | awk '{print $2}')
+      if [ -n "${p}" ] && [ "${p}" -ge $(( POS_BEFORE_CALL - 3000000 )) ]; then
+        good=$(( good + 1 )); [ "${good}" -ge 2 ] && break
+      elif [ -n "${p}" ]; then good=0; mp_call "${n}" "Seek x $(( POS_BEFORE_CALL - p ))"; seeks=$(( seeks + 1 )); fi
+    fi
+    sleep 0.3
+  done
+  [ "${muted}" = 1 ] && check_routing
+  car_mute "$1" 0
+  if [ "${same}" = 1 ]; then log "position after the call: $(( POS_BEFORE_CALL / 1000000 )) s wanted, now $(( $(mp_get "${n}" Position | awk '{print $2}') / 1000000 )) s, ${seeks} seek(s), car output muted meanwhile: $([ "${muted}" = 1 ] && echo yes || echo no)"
+  else log "music resumed after the call (other track or no position noted), car output muted meanwhile: $([ "${muted}" = 1 ] && echo yes || echo no)"; fi
+}
+LOGFILE=/var/log/bt-car-audio.log
+log(){ echo "bt-car-audio: $*"; [ "$(stat -c %s "${LOGFILE}" 2>/dev/null || echo 0)" -gt 1048576 ] && mv -f "${LOGFILE}" "${LOGFILE}.1"; echo "$(date +%T) $*" >> "${LOGFILE}"; }
+dp(){ echo "/org/bluez/${HCI}/dev_$1"; }
+resume_headset_enabled(){ local ui
+  ui=$(su defaultuser -c "env ${UENV} dconf read /bigbob/car-audio/resume_headset" 2>/dev/null)
+  case "${ui}" in true) return 0 ;; false) return 1 ;; esac
+  awk 'tolower($1)=="resume_headset"{v=tolower($2)} END{exit (v=="no")}' "${CONF}" 2>/dev/null; }
+prop(){ busctl get-property org.bluez "$(dp "$1")" org.bluez.Device1 "$2" 2>/dev/null | cut -d' ' -f2- | tr -d '"'; }
+dev_name(){ local n; n=$(awk -v m="${1//_/:}" 'toupper($1)==toupper(m){$1="";$2="";$3="";sub(/^ +/,"");print;exit}' "${CONF}" 2>/dev/null); echo "${n:-$(prop "$1" Alias)}"; }
+# Type: config file, then Settings > Bluetooth > device > Type (8 = car kit), then the class sent by the device
+is_car(){ local t c u
+  t=$(awk -v m="${1//_/:}" 'toupper($1)==toupper(m){print $3;exit}' "${CONF}" 2>/dev/null)
+  [ -n "${t}" ] && { [ "${t}" = car ]; return; }
+  u=$(su defaultuser -c "env ${UENV} dconf read /desktop/jolla/bluetooth/dev_$1/device_type" 2>/dev/null)
+  [ -n "${u}" ] && { [ "${u}" = 8 ]; return; }
+  c=$(prop "$1" Class); [ -n "${c}" ] || return 1
+  [ $(( (c>>8)&0x1f )) -eq 4 ] && [ $(( (c>>2)&0x3f )) -eq 8 ]; }
+# RSSI and transmit power, mean of 5 measures
+read_signal(){
+  local m="${1//_/:}" i r=0 t=0 n=0 l
+  for i in 1 2 3 4 5; do
+    l=$(btmgmt --index "${HCI#hci}" conn-info -t 0 "${m}" 2>/dev/null | awk '/RSSI/{print $2, $5}')
+    [ -n "${l}" ] && { r=$((r+${l% *})); t=$((t+${l#* })); n=$((n+1)); }; sleep 0.4
+  done
+  [ "${n}" -gt 0 ] && echo "$((r/n)) $((t/n))" || echo "-999 99"; }
+notify_choice(){
+  local actions="" hints="" m
+  for m in "$@"; do
+    actions+="'${m}', 'In: $(dev_name "${m}")', "
+    hints+="'x-nemo-remote-action-${m}': <'org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartUnit $(b64arg "bt-car-choice@${m}.service") $(b64arg replace)'>, "
+  done
+  NOTIF_ID=$(su defaultuser -c "env ${UENV} gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications --method org.freedesktop.Notifications.Notify 'Car audio' ${NOTIF_ID} icon-m-bluetooth-device 'Two cars connected' 'Same signal: which one are you in?' \"[${actions%, }]\" \"{${hints}'x-nemo-priority': <int32 100>}\" 0" | grep -oE '[0-9]+' | head -1)
+  NOTIF_ID=${NOTIF_ID:-0}; log "same signal -> notification ${NOTIF_ID}"; }
+close_notif(){ [ "${NOTIF_ID}" != 0 ] && su defaultuser -c "env ${UENV} gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications --method org.freedesktop.Notifications.CloseNotification ${NOTIF_ID}" >/dev/null 2>&1; NOTIF_ID=0; }
+b64arg(){ local s="$1" hex="" i c
+  for ((i=0;i<${#s};i++)); do printf -v c '%02x' "'${s:i:1}"; hex+="\\x00\\x${c}"; done
+  printf "\\x00\\x00\\x00\\x0a\\x00$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' 0 0 0 $(( ${#s}*2 )))${hex}" | base64 -w0; }
+block_dev(){ log "$(dev_name "$1") : weaker signal -> disconnected and blocked for ${BLOCK_TIME} s"
+  busctl set-property org.bluez "$(dp "$1")" org.bluez.Device1 Blocked b true
+  echo "$(( $(date +%s)+BLOCK_TIME ))" > "${STATE_DIR}/$1"; }
+unblock_dev(){ busctl set-property org.bluez "$(dp "$1")" org.bluez.Device1 Blocked b false && log "$(dev_name "$1") : unblocked"; rm -f "${STATE_DIR}/$1"; }
+A2DP=0000110b-0000-1000-8000-00805f9b34fb
+HEADSETS="${STATE_DIR}/headsets"
+headset_output(){ local k m
+  for k in $(su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | awk '$2 ~ /^bluez_sink\./{print $2}'); do
+    m=${k#bluez_sink.}; m=${m%%.*}; is_car "${m}" || return 0
+  done; return 1; }
+# Sets the volume kept for the target device before the move
+move_stream(){
+  local sn m mem app
+  sn=$2; case "${sn}" in [0-9]*) sn=$(su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | awk -v k="$2" '$1==k{print $2}') ;; esac
+  app=$(su defaultuser -c "env ${PAENV} pactl list sink-inputs" 2>/dev/null | awk -v i="$1" '/^Sink Input #/{c=(substr($3,2)==i)} c && /application.name = /{print; exit}')
+  if [[ "${sn}" == bluez_sink.* ]] && [[ "${app}" == *'"Media"'* ]]; then
+    m=${sn#bluez_sink.}; m=${m%%.*}
+    mem=$(awk -v m="${m}" '$1==m{print $2}' "${VOLS}" 2>/dev/null)
+    [ -n "${mem}" ] && su defaultuser -c "env ${PAENV} pactl set-sink-input-volume $1 ${mem}%" && log "volume: $(dev_name "${m}") -> ${mem} % set BEFORE moving stream #$1"
+  fi
+  su defaultuser -c "env ${PAENV} pactl move-sink-input $1 $2"; }
+NOA2DP=/var/lib/bt-car-audio/cars-no-own-a2dp; MISSED=/var/lib/bt-car-audio/cars-missed-a2dp; PHONE_OPENED=0
+# Seconds left to a car to open its music channel itself, and seconds a channel opened by the phone must hold
+# before the music leaves the headset for it (a Toyota cut such channels after 13 and 18 s, then opened its own)
+OWN_WAIT=45; TRIAL=25; TRIALF=/run/bt-car-audio-trial
+own_channel(){ busctl tree org.bluez 2>/dev/null | grep -qE "dev_$1/fd[0-9]+\$"; }
+trial_start(){ PHONE_OPENED=$(date +%s); grep -qx "$1" "${NOA2DP}" 2>/dev/null || echo "$1 $(( PHONE_OPENED + TRIAL ))" > "${TRIALF}"; }
+trial_end(){ PHONE_OPENED=0; rm -f "${TRIALF}"; }
+# True while the music must stay in the headset: channel of car $1 opened by the phone, not proven yet
+on_trial(){
+  local m="" t=0; [ -s "${TRIALF}" ] && read -r m t < "${TRIALF}"
+  [ "${m}" = "$1" ] && [ "$(date +%s)" -le "${t:-0}" ] && headset_output && ! own_channel "$1"
+}
+list_del(){ [ -e "$2" ] || return 0; grep -vx "$1" "$2" > "$2.tmp"; mv -f "$2.tmp" "$2"; }
+# A car is opened from the phone after 3 s only if it did not open its music channel itself twice in a row:
+# some cars open it after 12 to 20 s, and cut a channel opened before by the phone
+car_missed(){
+  grep -qx "$1" "${NOA2DP}" 2>/dev/null && return 0
+  if grep -qx "$1" "${MISSED}" 2>/dev/null; then list_del "$1" "${MISSED}"; echo "$1" >> "${NOA2DP}"; log "car remembered as never opening its music channel itself: 3 s wait next time"
+  else echo "$1" >> "${MISSED}"; fi
+}
+car_cut_early(){
+  [ "${PHONE_OPENED}" -gt 0 ] || return 0
+  if own_channel "$1"; then trial_end; list_del "$1" "${NOA2DP}"; list_del "$1" "${MISSED}"; log "$(dev_name "$1") opened its own music channel"; return 0; fi
+  [ $(( $(date +%s) - PHONE_OPENED )) -le "${TRIAL}" ] || { trial_end; return 0; }
+  su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | grep -q "bluez_sink.$1" && return 0
+  trial_end; A2DP_RETRY_T=$(date +%s); list_del "$1" "${NOA2DP}"; list_del "$1" "${MISSED}"
+  log "$(dev_name "$1") cut the music channel opened by the phone: it will be left to open it itself next time"
+}
+a2dp_open(){ busctl tree org.bluez 2>/dev/null | grep -qE "dev_$1/(sep[0-9]+/)?fd[0-9]+\$"; }
+# $1 = number of connected cars: streams to the car, or back to the headset
+route_to_car(){
+  local d m
+  if [ "$1" -ge 1 ]; then
+    local vs; vs=$(su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | awk -v m="bluez_sink.$(cat "${ACTIVE_CAR}" 2>/dev/null)" 'index($2,m)==1{print $2; exit}')
+    local lim=${OWN_WAIT}; grep -qx "$(cat "${ACTIVE_CAR}" 2>/dev/null)" "${NOA2DP}" 2>/dev/null && lim=3
+    if [ -z "${vs}" ] && [ $(( $(date +%s) - VC_T0 )) -lt "${lim}" ]; then
+      [ "${CAR_WAIT}" = 0 ] && { CAR_WAIT=1; log "car connected: headset kept until the car music output is ready (${lim} s, then opened from the phone)"; }
+      # the PLAY of the car can come only once its output is ready
+      [ -s "${PAUSE_WANTED}" ] && echo $(( $(date +%s) + 20 )) > "${PAUSE_WANTED}"
+      return 0
+    fi
+    [ "${CAR_WAIT}" = 1 ] && [ -z "${vs}" ] && [ "${IN_CALL}" = 1 ] && return 0
+    [ "${CAR_WAIT}" = 1 ] && [ -z "${vs}" ] && [ -s "${ACTIVE_CAR}" ] && { log "car music output still missing after ${lim} s: opening it from the phone"
+      trial_start "$(cat "${ACTIVE_CAR}")"; car_missed "$(cat "${ACTIVE_CAR}")"
+      open_car_music "$(cat "${ACTIVE_CAR}" 2>/dev/null)"
+      vs=$(su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | awk -v m="bluez_sink.$(cat "${ACTIVE_CAR}" 2>/dev/null)" 'index($2,m)==1{print $2; exit}'); }
+    [ "${CAR_WAIT}" = 1 ] && [ -n "${vs}" ] && [ "${PHONE_OPENED}" = 0 ] && list_del "$(cat "${ACTIVE_CAR}" 2>/dev/null)" "${MISSED}"
+    [ "${CAR_WAIT}" = 1 ] && { CAR_WAIT=2; log "car music output: ${vs:-missing after ${lim} s} ($(( $(date +%s) - VC_T0 )) s after the connection)"
+      if [ -n "${vs}" ] && on_trial "$(cat "${ACTIVE_CAR}" 2>/dev/null)"; then log "music kept in the headset until this channel has held ${TRIAL} s"
+      elif [ -n "${vs}" ]; then for i in $(su defaultuser -c "env ${PAENV} pactl list sink-inputs" | awk '/^Sink Input #/{i=substr($3,2)} /application.name = "(Media|Gallery)"/{print i}'); do move_stream "${i}" "${vs}" && log "stream #${i} moved to the car"; done; fi
+      [ -n "${vs}" ] && [ -s "${PAUSE_WANTED}" ] && [ "$(play_state)" != Playing ] && echo $(( $(date +%s) + 20 )) > "${PAUSE_WANTED}"
+      A2DP_RETRY=0; A2DP_RETRY_T=$(date +%s); }
+    [ "${CAR_WAIT}" = 2 ] && [ "${IN_CALL}" = 0 ] && car_cut_early "$(cat "${ACTIVE_CAR}" 2>/dev/null)"
+    if [ "${CAR_WAIT}" = 2 ] && [ "${IN_CALL}" = 0 ] && [ -s "${ACTIVE_CAR}" ] && [ "${A2DP_RETRY}" -lt 3 ] && [ $(( $(date +%s) - A2DP_RETRY_T )) -ge $(( lim == 3 ? 20 : lim )) ]; then
+      vs=$(su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | awk -v m="bluez_sink.$(cat "${ACTIVE_CAR}" 2>/dev/null)" 'index($2,m)==1{print $2; exit}')
+      if [ -z "${vs}" ]; then
+        A2DP_RETRY=$(( A2DP_RETRY + 1 )); A2DP_RETRY_T=$(date +%s)
+        log "car music output still missing: new attempt ${A2DP_RETRY}/3"
+        trial_start "$(cat "${ACTIVE_CAR}")"
+        open_car_music "$(cat "${ACTIVE_CAR}")" && check_routing
+      fi
+    fi
+    for d in $(busctl tree org.bluez 2>/dev/null | grep -oE 'dev_[0-9A-F_]+$' | sort -u); do
+      m=${d#dev_}; is_car "${m}" && continue
+      [ "$(prop "${m}" Connected)" = true ] && a2dp_open "${m}" || continue
+      grep -qx "${m}" "${HEADSETS}" 2>/dev/null && continue
+      log "car connected: music channel of $(dev_name "${m}") kept open, streams moved to the car"
+      echo "${m}" >> "${HEADSETS}"
+    done
+  elif [ -s "${HEADSETS}" ] || [ "${CAR_WAIT}" != 0 ]; then
+    if [ "${IN_CALL}" = 1 ]; then
+      if [ "${DEP_IN_CALL}" = 0 ]; then
+        DEP_IN_CALL=1; log "car gone during a call: headsets reconnected for the call only, music after the call"
+        while read -r m; do
+          grep -qx "${m}" "${CALL_HEADSETS}" 2>/dev/null && [ "$(prop "${m}" Connected)" != true ] && busctl call org.bluez "$(dp "${m}")" org.bluez.Device1 Connect >/dev/null 2>&1
+        done < "${HEADSETS}"
+      fi
+      return 0
+    fi
+    DEP_IN_CALL=0
+    CAR_WAIT=0
+    local do_resume=0
+    [ $(( $(date +%s) - LAST_PLAYING_IN_CAR )) -le 30 ] && do_resume=1
+    [ "${do_resume}" = 1 ] && ! resume_headset_enabled && { do_resume=0; log "no resume in the headset: resume_headset disabled (Settings or conf)"; }
+    LAST_PLAYING_IN_CAR=0
+    while read -r m; do
+      if grep -qx "${m}" "${CALL_HEADSETS}" 2>/dev/null && [ "$(prop "${m}" Connected)" != true ]; then
+        log "car gone: $(dev_name "${m}") connected again (was disconnected for a call)"; busctl call org.bluez "$(dp "${m}")" org.bluez.Device1 Connect 2>&1 | sed "s/^/  /"; sleep 5
+      fi
+      [ "$(prop "${m}" Connected)" = true ] && ! a2dp_open "${m}" && { log "car gone: music channel of $(dev_name "${m}") opened again"; busctl call org.bluez "$(dp "${m}")" org.bluez.Device1 ConnectProfile s "${A2DP}" 2>&1 | sed 's/^/  /'; }
+      sleep 6
+      su defaultuser -c "env ${PAENV} pactl list short sinks" | grep -q "bluez_sink.${m}" || { log "card of $(dev_name "${m}") off -> a2dp_sink"; su defaultuser -c "env ${PAENV} pactl set-card-profile bluez_card.${m} a2dp_sink"; sleep 3; }
+      s=$(su defaultuser -c "env ${PAENV} pactl list short sinks" | awk -v m="bluez_sink.${m}" 'index($2,m)==1{print $1}')
+      for i in $(su defaultuser -c "env ${PAENV} pactl list sink-inputs" | awk '/^Sink Input #/{i=substr($3,2)} /application.name = "(Media|Gallery)"/{print i}'); do [ -n "${s}" ] && move_stream "${i}" "${s}" && log "stream #${i} moved back to $(dev_name "${m}")"; done
+    done < "${HEADSETS}"
+    rm -f "${HEADSETS}"
+    rm -f "${CALL_HEADSETS}"
+    if [ "${do_resume}" = 1 ] && ! headset_output; then do_resume=0; log "no headset music output: music stays paused"; fi
+    if [ "${do_resume}" = 1 ] && [ "$(play_state)" = Paused ]; then
+      mpris Play && log "music resumed in the headset (the pause came from the car at ignition off)"
+    fi
+  fi
+}
+CALL_HEADSETS="${STATE_DIR}/call-headsets"
+CALLSF=/run/bt-car-audio-calls
+# ofono without an answer = last known value
+call_count(){ local r x out="" ok=0 n
+  for r in /ril_0 /ril_1; do x=$(busctl call org.ofono "${r}" org.ofono.VoiceCallManager GetCalls 2>/dev/null) && ok=1; out+="${x}"; done
+  if [ "${ok}" = 0 ]; then cat "${CALLSF}" 2>/dev/null || echo 0; return; fi
+  n=$(grep -o '/voicecall[0-9]*' <<<"${out}" | wc -l); echo "${n}" > "${CALLSF}"; echo "${n}"; }
+in_call(){ [ "$(call_count)" -ge 1 ]; }
+call_active(){ local r; for r in /ril_0 /ril_1; do busctl call org.ofono "${r}" org.ofono.VoiceCallManager GetCalls 2>/dev/null; done | grep -q '"State" s "active"'; }
+INCALLF=/run/bt-car-audio-in-call; IN_CALL=0; NA_ZERO=0; CALL_T0=0
+in_call_cached(){ [ "$(cat "${INCALLF}" 2>/dev/null || echo 0)" = 1 ] || [ "$(cat "${CALLSF}" 2>/dev/null || echo 0)" -ge 1 ]; }
+hf_card(){ busctl call org.ofono / org.ofono.HandsfreeAudioManager GetCards 2>/dev/null | tr ' ' '\n' | awk -v m="\"${1//_/:}\"" '/^"\/card_/{c=$0} toupper($0)==toupper(m){gsub(/"/,"",c); print c; exit}'; }
+sco_on(){ hcitool -i "${HCI}" con 2>/dev/null | grep -qiE "[<>] e?SCO ${1//_/:} "; }
+# The headsets are disconnected so that the call moves to the car
+call_to_car(){
+  local d m c k
+  for k in 1 2 3 4 5 6; do sco_on "$1" && break; sleep 0.5; done
+  if sco_on "$1"; then log "call audio already on $(dev_name "$1"): headsets left connected"; return 0; fi
+  for d in $(busctl tree org.bluez 2>/dev/null | grep -oE 'dev_[0-9A-F_]+$' | sort -u); do
+    m=${d#dev_}; is_car "${m}" && continue
+    [ "$(prop "${m}" Connected)" = true ] || continue
+    [ -n "$(hf_card "${m}")" ] || continue
+    log "call in progress and car: $(dev_name "${m}") disconnected so that the call moves to the car"
+    busctl call org.bluez "$(dp "${m}")" org.bluez.Device1 Disconnect 2>&1 | sed 's/^/  /'
+    grep -qx "${m}" "${CALL_HEADSETS}" 2>/dev/null || echo "${m}" >> "${CALL_HEADSETS}"
+    grep -qx "${m}" "${HEADSETS}" 2>/dev/null || echo "${m}" >> "${HEADSETS}"
+  done
+  sleep 2; c=$(hf_card "$1")
+  if [ -n "${c}" ]; then busctl call org.ofono "${c}" org.ofono.HandsfreeAudioCard Connect 2>&1 | sed 's/^/  /'; log "call audio requested on $(dev_name "$1") (${c})"
+  else log "no ofono hands-free card for the car: call audio not moved"; fi
+}
+open_car_music(){
+  local k
+  su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | grep -q "bluez_sink.$1" && return 0
+  in_call && { log "music channel of $(dev_name "$1") NOT opened: call in progress"; return 1; }
+  log "music output of $(dev_name "$1") missing: opening its music channel"
+  busctl call org.bluez "$(dp "$1")" org.bluez.Device1 ConnectProfile s "${A2DP}" 2>&1 | sed 's/^/  /'
+  local t0; t0=$(date +%s)
+  for k in $(seq 1 18); do
+    su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | grep -q "bluez_sink.$1" && { log "music output of $(dev_name "$1") ready ($(( $(date +%s) - t0 )) s)"; return 0; }
+    # channel open but no output yet: the card profile must be selected (at once, no use waiting)
+    [ "${k}" -lt 6 ] && a2dp_open "$1" && su defaultuser -c "env ${PAENV} pactl set-card-profile bluez_card.$1 a2dp_sink" 2>/dev/null && { sleep 0.3; continue; }
+    [ "${k}" = 6 ] && in_call && { log "call started: music channel of $(dev_name "$1") left alone"; return 1; }
+    [ "${k}" = 6 ] && su defaultuser -c "env ${PAENV} pactl set-card-profile bluez_card.$1 a2dp_sink" 2>/dev/null
+    sleep 1
+  done
+  log "music output of $(dev_name "$1") still missing after 15 s"; return 1
+}
+# Every Media player or Gallery stream must be on the car, else on the headset
+check_routing(){
+  in_call_cached && return 0
+  local sk target s i cur skip="-"
+  sk=$(su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null)
+  target=""
+  for s in $(awk '/bluez_sink\./{print $2}' <<<"${sk}"); do m=${s#bluez_sink.}; m=${m%%.*}; is_car "${m}" || continue; on_trial "${m}" && { skip="bluez_sink.${m}"; continue; }; target=${s}; break; done
+  [ -n "${target}" ] || target=$(awk -v x="${skip}" '/bluez_sink\./ && index($2,x)!=1{print $2; exit}' <<<"${sk}")
+  [ -n "${target}" ] || return 0
+  s=$(awk -v c="${target}" '$2==c{print $1}' <<<"${sk}")
+  su defaultuser -c "env ${PAENV} pactl list sink-inputs" 2>/dev/null | awk '/^Sink Input #/{i=substr($3,2)} /^\tSink:/{k=$2} /application.name = "(Media|Gallery)"/{print i, k, $3}' | while read -r i cur a; do
+    [ "${cur}" = "${s}" ] && continue
+    log "routing guard: stream ${a} #${i} moved from output #${cur} to ${target}"
+    move_stream "${i}" "${s}"
+  done
+}
+# A car can send PLAY by itself after its connection
+cancel_auto_play(){
+  in_call_cached && return 0
+  [ -s "${PAUSE_WANTED}" ] || return 0
+  [ "$(date +%s)" -le "$(cat "${PAUSE_WANTED}")" ] || { rm -f "${PAUSE_WANTED}"; log "automatic PLAY window over (no PLAY received)"; return 0; }
+  if [ "$(play_state)" = Playing ]; then
+    mpris Pause; rm -f "${PAUSE_WANTED}"; log "automatic PLAY of the car cancelled (music was paused before the connection)"
+    if [ -s "${VIDEO_AT_CONNECT}" ] && [ "$(date +%s)" -le "$(cat "${VIDEO_AT_CONNECT}")" ]; then sleep 1; gallery_call Play && log "video played again (the PLAY of the car had started the Media player)"; rm -f "${VIDEO_AT_CONNECT}"; fi
+  fi
+}
+# The car lost its music channel while the music was paused: it can send PLAY when the channel comes back
+rearm_auto_play(){
+  local c; c=$(cat "${ACTIVE_CAR}" 2>/dev/null); [ -n "${c}" ] || return 0
+  in_call_cached && return 0
+  su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | grep -q "bluez_sink.${c}" && return 0
+  [ "$(play_state)" = Playing ] && return 0
+  [ "$(prior_state 10)" = Playing ] && return 0
+  [ -s "${PAUSE_WANTED}" ] && [ "$(cat "${PAUSE_WANTED}")" -ge $(( $(date +%s) + 10 )) ] && return 0
+  echo $(( $(date +%s) + 20 )) > "${PAUSE_WANTED}"; log "music channel of $(dev_name "${c}") lost, music paused: an automatic PLAY will be cancelled (20 s)"
+}
+ACTIVE_CAR=/run/bt-car-audio-active; PROXY_STOPPED=/run/bt-car-audio-proxy-stopped
+app_stream(){ su defaultuser -c "env ${PAENV} pactl list sink-inputs" 2>/dev/null | awk -v a="application.name = \"$1\"" '/^Sink Input #/{i=substr($3,2)} /^\tCorked:/{c=$2} index($0,a){print i, c}'; }
+video_playing(){ app_stream Gallery | grep -q ' no$'; }
+mute_app(){ local i c; app_stream "$1" | while read -r i c; do su defaultuser -c "env ${PAENV} pactl set-sink-input-mute ${i} $2"; done; }
+mute_speaker(){ local s; for s in $(su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | awk '$2 ~ /^sink\./{print $2}'); do su defaultuser -c "env ${PAENV} pactl set-sink-mute ${s} $1"; done; }
+position(){ su defaultuser -c "env ${UENV} busctl --user get-property $1 /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Position" 2>/dev/null | awk '{print $2}'; }
+# Only one player announced to the car: some cars follow the first one and mute the others
+update_relay(){
+  local relay_state; relay_state=$(su defaultuser -c "env ${UENV} systemctl --user is-active gallery-bt-relay" 2>/dev/null)
+  if [ -n "$(gallery_name)" ] && { [ "$(cat "${LAST_PLAYER}" 2>/dev/null)" = Gallery ] || [ "${#vc[@]}" -gt 0 ]; }; then
+    if [ "${relay_state}" = active ]; then
+      [ "$(su defaultuser -c "env ${UENV} systemctl --user is-active mpris-proxy" 2>/dev/null)" = active ] || return 0
+      su defaultuser -c "env ${UENV} systemctl --user stop mpris-proxy"; touch "${PROXY_STOPPED}"; log "mpris-proxy started by something else during the video: stopped again (Gallery only)"; return 0
+    fi
+    su defaultuser -c "env ${UENV} systemctl --user stop mpris-proxy"; touch "${PROXY_STOPPED}"
+    su defaultuser -c "env ${UENV} systemctl --user reset-failed gallery-bt-relay" 2>/dev/null
+    su defaultuser -c "env ${UENV} systemd-run --user --quiet --unit=gallery-bt-relay /usr/libexec/bt-car-audio/gallery-bt-relay" && log "video is the active player: only Gallery announced over Bluetooth (relay on, mpris-proxy stopped)"
+  else
+    if [ "${relay_state}" = active ] && [ "${#vc[@]}" -gt 0 ]; then return 0; fi
+    [ "${relay_state}" = active ] && { su defaultuser -c "env ${UENV} systemctl --user stop gallery-bt-relay"; log "Media player active (or Gallery closed): relay stopped"; }
+    [ -e "${PROXY_STOPPED}" ] && { su defaultuser -c "env ${UENV} systemctl --user start mpris-proxy"; rm -f "${PROXY_STOPPED}"; log "mpris-proxy started again (Media player announced)"; }
+  fi
+}
+gallery_name(){
+  local n s p=""
+  for n in $(mpris_names jolla-gallery); do
+    s=$(su defaultuser -c "env ${UENV} busctl --user get-property ${n} /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player PlaybackStatus" 2>/dev/null)
+    case "${s}" in *Playing*) echo "${n}"; return ;; esac
+    [ -n "${p}" ] || p=${n}
+  done
+  [ -n "${p}" ] && echo "${p}"
+}
+LAST_PLAYER=/run/bt-car-audio-last-player
+# Commands sent to the Media player while a video is the active player
+watch_avrcp(){
+  local l cmd mu ge mid
+  while :; do
+    env BT_CAR_AUDIO_WATCH=1 dbus-monitor --system "type='method_call',interface='org.mpris.MediaPlayer2.Player'" 2>/dev/null | while read -r l; do
+      case "${l}" in *"member="*) ;; *) continue ;; esac
+      cmd=${l##*member=}; cmd=${cmd%% *}
+      case "${cmd}" in Play|Pause|PlayPause|Stop|Next|Previous) ;; *) continue ;; esac
+      [ "$(cat "${LAST_PLAYER}" 2>/dev/null)" = Gallery ] || continue
+      mid=$(su defaultuser -c "env ${UENV} busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s $(player_name)" 2>/dev/null | awk '{gsub(/"/,"",$2); print $2}')
+      mid=${mid#:}; mid=${mid//./_}
+      case "${l}" in *"path=/_${mid};"*) ;; *) continue ;; esac
+      sleep 0.4
+      [ "$(play_state)" = Playing ] && { mpris Pause; mu=" (Media player paused again)"; } || mu=""
+      ge=$(gallery_state)
+      case "${cmd}" in
+        Pause|Stop) gallery_call Pause ;;
+        PlayPause) if [ "${ge}" = Playing ]; then gallery_call Pause; else gallery_call Play; fi ;;
+        *) [ "${ge}" = Playing ] || gallery_call Play ;;
+      esac
+      echo Gallery > "${LAST_PLAYER}"
+      log "Bluetooth ${cmd} received by the Media player while the video is the active player: applied to Gallery${mu} (Gallery ${ge:-?} -> $(gallery_state))"
+    done
+    sleep 2
+  done
+}
+gallery_call(){ local n; n=$(gallery_name); [ -n "${n}" ] || return 1; su defaultuser -c "env ${UENV} busctl --user call ${n} /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player $1" >/dev/null 2>&1; }
+gallery_state(){ local n; n=$(gallery_name); [ -n "${n}" ] || return 0; su defaultuser -c "env ${UENV} busctl --user get-property ${n} /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player PlaybackStatus" 2>/dev/null | awk '{gsub(/"/,"",$2); print $2}'; }
+VIDEO_AT_CONNECT=/run/bt-car-audio-video-at-connect
+video_mute_on_departure(){
+  local v; [ -s "${ACTIVE_CAR}" ] || return 0; v=$(cat "${ACTIVE_CAR}")
+  in_call_cached && return 0
+  [ "$(prop "${v}" Connected)" = true ] && return 0
+  video_playing && app_stream Gallery | grep -q . && { mute_app Gallery 1; log "car gone: video sound muted at once"; }
+}
+# The car has left during a video
+video_pause(){
+  local n pos p2 k ge
+  ge=$(gallery_state)
+  if [ -n "${ge}" ] && [ "${ge}" != Stopped ]; then
+    gallery_call Pause; sleep 1
+    log "car gone: MPRIS pause sent to Gallery (before ${ge}, after $(gallery_state))"
+  fi
+  video_playing || return 0
+  mute_app Gallery 1; mute_speaker 1; log "car gone during a video: video sound and loudspeaker muted"
+  n=$(player_name)
+  if [ -n "${n}" ]; then
+    pos=$(position "${n}"); mpris Play
+    for k in 1 2 3 4 5 6 7 8; do sleep 0.5; video_playing || break; done
+    sleep 0.5; mpris Pause; sleep 0.5; p2=$(position "${n}")
+    [ -n "${pos}" ] && [ -n "${p2}" ] && su defaultuser -c "env ${UENV} busctl --user call ${n} /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player Seek x $(( pos - p2 ))" >/dev/null 2>&1
+  fi
+  if video_playing; then
+    dbus-send --system --type=method_call --dest=com.nokia.mce /com/nokia/mce/request com.nokia.mce.request.req_tklock_mode_change string:locked; sleep 2
+    log "video paused by locking the screen (${n:+Media player without effect}${n:-Media player closed})"
+  else log "video paused (the Media player took the sound for ~2 s, muted, then paused at its position)"; fi
+  sleep 1; mute_speaker 0; mute_app Gallery 0
+}
+# Only the streams of the Media player and the Gallery count: each key of the keyboard also plays a sound
+pulse_event(){
+  local id=${1##*\#}
+  case "$1" in
+    *"'remove' on sink-input #"*) [ -n "${OURS[${id}]:-}" ] || return 0; unset "OURS[${id}]"; wake ;;
+    *" on sink-input #"*)
+      if [ -z "${OURS[${id}]:-}" ]; then stream_is_ours "${id}" || return 0; OURS[${id}]=1; fi
+      wake; video_mute_on_departure; cancel_auto_play; check_routing ;;
+    *"'change' on sink #"*) sink_is_bt "${id}" && wake ;;
+    *"'remove' on sink #"*) wake; rearm_auto_play ;;
+    *" on sink #"*|*" on card #"*|*" on source-output #"*) wake ;;
+  esac
+  return 0
+}
+stream_is_ours(){ su defaultuser -c "env ${PAENV} pactl list sink-inputs" 2>/dev/null | awk -v i="$1" '/^Sink Input #/{c=(substr($3,2)==i)} c && /application.name = "(Media|Gallery)"/{f=1} END{exit !f}'; }
+sink_is_bt(){ su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | awk -v k="$1" '$1==k && $2 ~ /^bluez_sink\./{f=1} END{exit !f}'; }
+watch_pulse(){
+  local l i; declare -A OURS=()
+  while :; do
+    su defaultuser -c "env BT_CAR_AUDIO_WATCH=1 ${PAENV} pactl subscribe" 2>/dev/null | {
+      for i in $(app_stream Media | cut -d' ' -f1) $(app_stream Gallery | cut -d' ' -f1); do OURS[${i}]=1; done
+      while read -r l; do pulse_event "${l}"; done; }
+    sleep 2
+  done
+}
+VOLS="${STATE_DIR}/volumes"; LAST_DEV=""; LAST_DEV_VOL=0; LAST_DEV_AVRCP=127; LAST_STREAM=""
+avrcp(){ local t; t=$(busctl tree org.bluez 2>/dev/null | grep -oE "/org/bluez/${HCI}/dev_$1/(sep[0-9]+/)?fd[0-9]+\$" | head -1); [ -n "${t}" ] && busctl get-property org.bluez "${t}" org.bluez.MediaTransport1 Volume 2>/dev/null | awk '{print $2}'; }
+# Volume of the Media player stream, kept for each device
+device_volume(){
+  local l i k v s m av mem target
+  l=$(su defaultuser -c "env ${PAENV} pactl list sink-inputs" 2>/dev/null | awk '/^Sink Input #/{i=substr($3,2)} /^\tSink:/{k=$2} /^\tVolume:/{v=$5} /application.name = "Media"/{print i, k, v; exit}')
+  [ -n "${l}" ] || return 0
+  read -r i k v <<<"${l}"; v=${v%\%}
+  s=$(su defaultuser -c "env ${PAENV} pactl list short sinks" | awk -v k="${k}" '$1==k{print $2}')
+  case "${s}" in bluez_sink.*) m=${s#bluez_sink.}; m=${m%%.*} ;; *) m="" ;; esac
+  if [ -n "${LAST_DEV}" ] && [ "${m}" != "${LAST_DEV}" ] && [ "${LAST_DEV_VOL}" -gt 0 ]; then
+    if [ "$(awk -v m="${LAST_DEV}" '$1==m{print $2}' "${VOLS}" 2>/dev/null)" != "${LAST_DEV_VOL}" ]; then
+      { grep -v "^${LAST_DEV} " "${VOLS}" 2>/dev/null; echo "${LAST_DEV} ${LAST_DEV_VOL}"; } > "${VOLS}.tmp" && mv "${VOLS}.tmp" "${VOLS}"
+    fi
+    log "volume saved at disconnection: $(dev_name "${LAST_DEV}") = ${LAST_DEV_VOL} %"
+  fi
+  [ -n "${m}" ] || { LAST_DEV=""; return 0; }
+  av=$(avrcp "${m}"); av=${av:-127}
+  mem=$(awk -v m="${m}" '$1==m{print $2}' "${VOLS}" 2>/dev/null)
+  if [ "${m}" != "${LAST_DEV}" ] || [ "${i}" != "${LAST_STREAM}" ]; then
+    if [ -n "${mem}" ]; then target=${mem}
+    elif [ -n "${LAST_DEV}" ] && [ "${av}" -gt 0 ]; then target=$(( LAST_DEV_VOL * LAST_DEV_AVRCP / av )); [ "${target}" -lt 15 ] && target=15; [ "${target}" -gt 100 ] && target=100
+    else target=""; fi
+    if [ -n "${target}" ] && [ "${target}" != "${v}" ]; then
+      log "volume: $(dev_name "${m}") -> ${target} % (${mem:+kept }${mem:-computed from ${LAST_DEV_VOL} % x ${LAST_DEV_AVRCP}/127, AVRCP ${av}/127})"
+      su defaultuser -c "env ${PAENV} pactl set-sink-input-volume ${i} ${target}%"; v=${target}
+    fi
+    LAST_DEV=${m}; LAST_STREAM=${i}
+  elif [ "${v}" != "${mem}" ]; then
+    { grep -v "^${m} " "${VOLS}" 2>/dev/null; echo "${m} ${v}"; } > "${VOLS}.tmp" && mv "${VOLS}.tmp" "${VOLS}"
+    log "volume changed by the user: $(dev_name "${m}") = ${v} % saved"
+  fi
+  LAST_DEV_VOL=${v}; LAST_DEV_AVRCP=${av}
+}
+[ "${1:-}" = test-video-pause ] && { video_pause; exit 0; }
+for f in "${STATE_DIR}"/dev_* "${STATE_DIR}"/[0-9A-F][0-9A-F]_*; do [ -e "${f}" ] && unblock_dev "$(basename "${f}")"; done
+rm -f "${STATE_DIR}/kept"
+declare -A HS_SEEN HS_OFF HS_MIC; HS_PLAY_UNTIL=0; PLAY_LOOP=""; HS_INIT=0
+# $1 = number of connected cars
+headset_watch(){
+  local d m now st
+  now=$(date +%s); st=$(play_state)
+  declare -A cur=()
+  for d in $(busctl tree org.bluez 2>/dev/null | grep -oE 'dev_[0-9A-F_]+$' | sort -u); do
+    m=${d#dev_}
+    [ "$(prop "${m}" Connected)" = true ] || continue
+    is_car "${m}" && continue
+    busctl get-property org.bluez "$(dp "${m}")" org.bluez.Device1 UUIDs 2>/dev/null | grep -q '0000110b' || continue
+    cur[${m}]=1
+    if [ -z "${HS_SEEN[${m}]:-}" ] && [ "${HS_INIT}" = 1 ] && [ "$1" -eq 0 ] && [ "${IN_CALL}" = 1 ] \
+       && [ $(( $(date +%s) - $(cat "/run/bt-car-audio-call-moved-${m}" 2>/dev/null || echo 0) )) -gt 60 ]; then
+      date +%s > "/run/bt-car-audio-call-moved-${m}"
+      log "headset $(dev_name "${m}") connected during a call: call audio checked for 5 s"
+      ( for k in 1 2 3 4 5 6 7 8 9 10; do sco_on "${m}" && { log "headset $(dev_name "${m}"): call audio already on the headset"; exit 0; }; sleep 0.5; done
+        log "headset $(dev_name "${m}"): call audio still on the phone -> reconnection to move the call"
+        busctl call org.bluez "$(dp "${m}")" org.bluez.Device1 Disconnect >/dev/null 2>&1; sleep 4
+        busctl call org.bluez "$(dp "${m}")" org.bluez.Device1 Connect >/dev/null 2>&1
+        for k in $(seq 1 20); do sco_on "${m}" && { log "headset $(dev_name "${m}"): call audio on the headset"; exit 0; }; sleep 0.5; done
+        log "headset $(dev_name "${m}"): call audio still NOT on the headset after reconnection" ) &
+    fi
+    if [ -z "${HS_SEEN[${m}]:-}" ] && [ "${HS_INIT}" = 1 ]; then
+      echo "${now}" > /run/bt-car-audio-headset-connected
+      log "headset $(dev_name "${m}") connected: streams = $(pa_streams)"
+      if [ "$(prior_state 6)" != Playing ]; then
+        HS_PLAY_UNTIL=$(( now + 10 ))
+        log "headset $(dev_name "${m}") connected, music not playing before: an automatic PLAY will be cancelled (10 s)"
+      fi
+    fi
+    if [ "$1" -eq 0 ] && [ "${IN_CALL}" = 0 ] && a2dp_open "${m}" && ! su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | grep -q "bluez_sink.${m}"; then
+      HS_OFF[${m}]=$(( ${HS_OFF[${m}]:-0} + 1 ))
+      if [ "${HS_OFF[${m}]}" -ge 2 ] && mic_busy; then
+        [ "${HS_MIC[${m}]:-0}" = 1 ] || log "headset $(dev_name "${m}"): card off but the microphone is in use ($(pa_streams)): profile left alone"
+        HS_MIC[${m}]=1; HS_OFF[${m}]=0
+      elif [ "${HS_OFF[${m}]}" -ge 2 ]; then
+        HS_MIC[${m}]=0
+        log "headset $(dev_name "${m}"): music channel open but card off -> a2dp_sink"
+        su defaultuser -c "env ${PAENV} pactl set-card-profile bluez_card.${m} a2dp_sink" 2>&1 | sed 's/^/  /'
+        HS_OFF[${m}]=0
+      fi
+    else HS_OFF[${m}]=0; fi
+  done
+  for m in "${!HS_SEEN[@]}"; do [ -n "${cur[${m}]:-}" ] || unset "HS_SEEN[${m}]"; done
+  for m in "${!cur[@]}"; do HS_SEEN[${m}]=1; done
+  if [ "${HS_PLAY_UNTIL}" -gt 0 ]; then
+    if [ "${now}" -le "${HS_PLAY_UNTIL}" ] && [ "${st}" = Playing ]; then
+      mpris Pause; st=Paused; HS_PLAY_UNTIL=0; log "automatic PLAY of the headset cancelled (music was not playing before)"
+    elif [ "${now}" -gt "${HS_PLAY_UNTIL}" ]; then HS_PLAY_UNTIL=0; fi
+  fi
+  PLAY_LOOP=${st}; HS_INIT=1; echo "${st}" > "${PLAY_FILE}"
+}
+PLAY_FILE=/run/bt-car-audio-play-state; HPMUTE=/run/bt-car-audio-hp-muted
+LHIST=/run/bt-car-audio-play-history
+watch_play_state(){
+  local l snd="" want=0 s
+  while :; do
+    su defaultuser -c "env BT_CAR_AUDIO_WATCH=1 ${UENV} dbus-monitor --session \"type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'\"" 2>/dev/null | while read -r l; do
+      case "${l}" in
+        signal*sender=*) snd=${l#*sender=}; snd=${snd%% *}; want=0 ;;
+        *'string "PlaybackStatus"'*) want=1 ;;
+        *variant*string*) [ "${want}" = 1 ] || continue; want=0; s=${l##*string \"}; s=${s%\"*}
+          echo "$(date +%s) ${snd} ${s}" >> "${LHIST}"; wake
+          [ "$(wc -l < "${LHIST}")" -gt 200 ] && { tail -n 50 "${LHIST}" > "${LHIST}.tmp"; mv -f "${LHIST}.tmp" "${LHIST}"; } ;;
+      esac
+    done
+    sleep 2
+  done
+}
+media_owner(){ local n; n=$(player_name); [ -n "${n}" ] && su defaultuser -c "env ${UENV} busctl --user call org.freedesktop.DBus / org.freedesktop.DBus GetNameOwner s ${n}" 2>/dev/null | awk '{gsub(/"/,"",$2); print $2}'; }
+# State of the Media player $1 seconds ago
+prior_state(){
+  local o s; o=$(media_owner); [ -n "${o}" ] || { echo Stopped; return; }
+  s=$(awk -v t=$(( $(date +%s) - ${1:-3} )) -v o="${o}" '$1<=t && $2==o {s=$3} END{print s}' "${LHIST}" 2>/dev/null)
+  if [ -z "${s}" ]; then
+    awk -v t=$(( $(date +%s) - ${1:-3} )) -v o="${o}" '$1>t && $2==o {print; exit}' "${LHIST}" 2>/dev/null | grep -q ' Playing$' && { echo Paused; return; }
+    s=$(play_state)
+  fi
+  echo "${s:-Stopped}"
+}
+# A car can pause the music some seconds before the call is known here (6 s measured): this pause belongs to the call
+CALL_PAUSE_MAX=12
+paused_by_call(){
+  local o; o=$(media_owner); [ -n "${o}" ] || return 1
+  [ "$(cat "${LAST_PLAYER}" 2>/dev/null)" = Media ] || return 1
+  awk -v now="$(date +%s)" -v max="${CALL_PAUSE_MAX}" -v o="${o}" '$2==o {if (st=="Playing" && $3!="Playing") t=$1; st=$3} END{exit !(st!="" && st!="Playing" && t>0 && now-t<=max)}' "${LHIST}" 2>/dev/null
+}
+resume_if_paused(){
+  local k
+  for k in $(seq 1 20); do
+    sleep 0.5
+    if [ "$(play_state)" = Paused ]; then mpris Play; log "music was playing before $(dev_name "$1") connected and got paused: played again"; return 0; fi
+  done
+}
+hp_mute(){ su defaultuser -c "env ${PAENV} sh -c 'for s in sink.primary_output sink.deep_buffer sink.fast; do pactl set-sink-mute \$s $1; done'" 2>/dev/null
+  if [ "$1" = 1 ]; then touch "${HPMUTE}"; else rm -f "${HPMUTE}"; fi; }
+# Loudspeaker muted while the automatic PLAY of a headset is cancelled
+watch_headset(){
+  local l path conn m k
+  while :; do
+    env BT_CAR_AUDIO_WATCH=1 dbus-monitor --system "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Device1'" 2>/dev/null | while read -r l; do
+      case "${l}" in
+        signal*path=*) path=${l##*path=}; path=${path%%;*}; conn=0; continue ;;
+        *'string "Connected"'*) conn=1; wake; continue ;;
+        *'boolean true'*) [ "${conn}" = 1 ] || continue; conn=0 ;;
+        *) continue ;;
+      esac
+      m=${path##*/dev_}; [ "${m}" != "${path}" ] || continue
+      if [ "$(prior_state 3)" = Playing ]; then
+        in_call_cached || { is_car "${m}" || resume_if_paused "${m}"; }
+        continue
+      fi
+      [ "$(call_count)" -ge 1 ] && continue
+      hp_mute 1
+      if is_car "${m}" || ! busctl get-property org.bluez "$(dp "${m}")" org.bluez.Device1 UUIDs 2>/dev/null | grep -q '0000110b'; then hp_mute 0; continue; fi
+      log "headset $(dev_name "${m}") connected, music not playing before: loudspeaker muted until its automatic PLAY is cancelled (10 s max)"
+      k=$(( $(date +%s) + 10 ))
+      while [ "$(date +%s)" -le "${k}" ]; do
+        if [ "$(play_state)" = Playing ]; then
+          mpris Pause
+          for c in 1 2 3 4 5 6 7 8 9 10; do [ "$(play_state)" = Playing ] || break; sleep 0.1; done
+          log "automatic PLAY of the headset cancelled, Media paused again: loudspeaker unmuted at once"
+          break
+        fi
+        sleep 0.1
+      done
+      hp_mute 0; [ "$(date +%s)" -gt "${k}" ] && log "no automatic PLAY within 10 s: loudspeaker unmuted"
+    done
+    sleep 2
+  done
+}
+log "started (conf ${CONF}, block time ${BLOCK_TIME} s)"
+for e in /proc/[0-9]*/environ; do grep -qzx "BT_CAR_AUDIO_WATCH=1" "${e}" 2>/dev/null && { p=${e#/proc/}; kill -TERM "${p%/environ}" 2>/dev/null; }; done
+rm -f "${TRIALF}"
+watch_pulse &
+[ -e "${HPMUTE}" ] && { hp_mute 0; log "loudspeaker unmuted at start (left muted before)"; }
+[ -e "${CARMUTE}" ] && { car_mute x 0; log "car music output unmuted at start (left muted before)"; }
+echo "$(date +%s) $(media_owner) $(play_state)" >> "${LHIST}"; watch_play_state &
+watch_headset &
+watch_calls &
+watch_avrcp &
+trap '[ -e "${HPMUTE}" ] && hp_mute 0; [ -e "${CARMUTE}" ] && car_mute x 0; close_notif; su defaultuser -c "env ${UENV} systemctl --user stop gallery-bt-relay" 2>/dev/null; [ -e "${PROXY_STOPPED}" ] && { su defaultuser -c "env ${UENV} systemctl --user start mpris-proxy"; rm -f "${PROXY_STOPPED}"; }; for f in "${STATE_DIR}"/[0-9A-F][0-9A-F]_*; do [ -e "${f}" ] && unblock_dev "$(basename "${f}")"; done; exit 0' TERM INT
+VC_T0=0; CAR_WAIT=0; A2DP_RETRY=3; A2DP_RETRY_T=0; DEP_IN_CALL=0; GONE_T0=0
+# One car, its music output ready (or given up), no call, nothing being watched: only events matter
+car_steady(){
+  [ "${#vc[@]}" -eq 1 ] && [ "${CAR_WAIT}" = 2 ] && [ "${CALL_BEFORE}" = 0 ] && [ "${IN_CALL}" = 0 ] && [ "${GONE_T0}" = 0 ] && [ "${HS_PLAY_UNTIL}" = 0 ] \
+    && [ "${PHONE_OPENED}" = 0 ] && [ ! -s "${PAUSE_WANTED}" ] && [ "${NOTIF_ID}" = 0 ] && [ ! -s "${STATE_DIR}/kept" ] || return 1
+  [ "${A2DP_RETRY}" -ge 3 ] || su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | grep -q "bluez_sink.${vc[0]}"
+}
+# Sleep until an event (sound, Bluetooth link, call, player), HSO_MAX seconds at most
+light_wait(){
+  local k=0 sig0 hsig0="" f unblock_due now
+  link_sig; sig0=${LSIG}; [ "${SYSFS_OK}" = 1 ] || hsig0=$(hcitool -i "${HCI}" con 2>/dev/null)
+  while [ "${k}" -lt "${HSO_MAX}" ]; do
+    sleep 1; k=$((k+1))
+    [ -s "${WAKEF}" ] && break
+    link_sig; [ "${LSIG}" = "${sig0}" ] || break
+    [ "${SYSFS_OK}" = 1 ] || { [ $((k % 2)) = 0 ] && [ "$(hcitool -i "${HCI}" con 2>/dev/null)" != "${hsig0}" ] && break; }
+    unblock_due=0; printf -v now '%(%s)T' -1
+    for f in "${STATE_DIR}"/[0-9A-F][0-9A-F]_*; do [ -e "${f}" ] && [ "${now}" -ge "$(<"${f}")" ] && unblock_due=1; done
+    [ "${unblock_due}" = 1 ] && break
+    if [ "${PLAY_BEFORE}" = Playing ] && [ $((k % 3)) = 0 ]; then
+      player_snapshot; [ "${SNAP_ST}" = Playing ] || break
+      [ "${#vc[@]}" -ge 1 ] && LAST_PLAYING_IN_CAR=${now}
+    fi
+  done
+}
+while :; do
+  # emptied before the checks, not after: an event during a full loop starts another one
+  : > "${WAKEF}"
+  now=$(date +%s)
+  [ -s "${STATE_DIR}/kept" ] || for f in "${STATE_DIR}"/[0-9A-F][0-9A-F]_*; do [ -e "${f}" ] && [ "${now}" -ge "$(cat "${f}")" ] && unblock_dev "$(basename "${f}")"; done
+  vc=()
+  for d in $(busctl tree org.bluez 2>/dev/null | grep -oE 'dev_[0-9A-F_]+$' | sort -u); do
+    m=${d#dev_}; [ "$(prop "${m}" Connected)" = true ] && is_car "${m}" && vc+=("${m}")
+  done
+  [ "${#vc[@]}" -ge 1 ] && [ "$(play_state)" = Playing ] && LAST_PLAYING_IN_CAR=$(date +%s)
+  [ "${#vc[@]}" -ge 1 ] && echo "${vc[0]}" > "${ACTIVE_CAR}"
+  if [ -s "${STATE_DIR}/kept" ] && ! printf '%s\n' "${vc[@]}" | grep -qx "$(<"${STATE_DIR}/kept")"; then
+    [ "${KEPT_GONE_T0}" = 0 ] && KEPT_GONE_T0=${now}
+    if [ $((now-KEPT_GONE_T0)) -ge 8 ]; then
+      for f in "${STATE_DIR}"/[0-9A-F][0-9A-F]_*; do
+        [ -e "${f}" ] && echo "$((now+KEPT_GONE_DELAY))" > "${f}"
+      done
+      log "$(dev_name "$(<"${STATE_DIR}/kept")") (kept car) disconnected for 8 s: blocked cars let go in ${KEPT_GONE_DELAY} s"
+      rm -f "${STATE_DIR}/kept"; KEPT_GONE_T0=0
+    fi
+  else
+    KEPT_GONE_T0=0
+  fi
+  na=$(call_count)
+  if [ "${na}" -ge 1 ]; then NA_ZERO=0; else NA_ZERO=$(( NA_ZERO + 1 )); fi
+  if [ "${na}" -ge 1 ] || { [ "${CALL_BEFORE}" = 1 ] && [ "${NA_ZERO}" -lt 2 ]; }; then IN_CALL=1; else IN_CALL=0; fi
+  echo "${IN_CALL}" > "${INCALLF}"
+  if [ "${CARS_BEFORE}" -ge 1 ] && [ "${#vc[@]}" -eq 0 ]; then
+    [ "${GONE_T0}" = 0 ] && { GONE_T0=${now}; log "car link lost: departure confirmed only after 8 s"; }
+    if [ $(( now - GONE_T0 )) -lt 8 ]; then sleep 1; continue; fi
+  elif [ "${GONE_T0}" != 0 ]; then
+    [ "${#vc[@]}" -ge 1 ] && { log "car back after $(( now - GONE_T0 )) s: micro-cut ignored"; mute_app Gallery 0; }
+    GONE_T0=0
+  fi
+  [ "${CARS_BEFORE}" -ge 1 ] && [ "${#vc[@]}" -eq 0 ] && { [ "${IN_CALL}" = 1 ] || video_pause; rm -f "${ACTIVE_CAR}" "${PAUSE_WANTED}"; trial_end; wifi_rescan & }
+  if [ "${CARS_BEFORE}" -eq 0 ] && [ "${#vc[@]}" -ge 1 ]; then
+    VC_T0=$(date +%s); CAR_WAIT=0; trial_end
+    video_playing && { echo $(( $(date +%s)+40 )) > "${VIDEO_AT_CONNECT}"; log "car connected during a video: played again if the PLAY of the car starts the Media player (40 s)"; }
+    LV=$(play_state); if [ "${LV}" = Paused ] || [ "${LV}" = Stopped ]; then echo $(( $(date +%s)+25 )) > "${PAUSE_WANTED}"; log "car connected, music paused: its automatic PLAY will be cancelled (25 s)"; else rm -f "${PAUSE_WANTED}"; fi
+  fi
+  CARS_BEFORE=${#vc[@]}
+  route_to_car "${#vc[@]}"
+  headset_watch "${#vc[@]}"
+  if [ "${IN_CALL}" = 1 ]; then
+    [ "${CALL_BEFORE}" = 0 ] && { CALL_T0=$(date +%s); PLAY_BEFORE_CALL=${PLAY_BEFORE}; URL_BEFORE_CALL=${LAST_URL}; POS_BEFORE_CALL=${LAST_POS:-0}
+      [ "${#vc[@]}" -ge 1 ] && [ "${PLAY_BEFORE_CALL}" != Playing ] && paused_by_call && { PLAY_BEFORE_CALL=Playing; log "music paused less than ${CALL_PAUSE_MAX} s before the call: it will be played again after the call"; }
+      log "call started (music just before: ${PLAY_BEFORE:-none}, position $(( ${LAST_POS:-0} / 1000000 )) s, last player: $(cat "${LAST_PLAYER}" 2>/dev/null))"; }
+    [ "${#vc[@]}" -ge 1 ] && [ "${CALL_MOVED}" = 0 ] && { call_active || [ $(( $(date +%s) - CALL_T0 )) -ge 20 ]; } \
+      && { call_to_car "${vc[0]}"; CALL_MOVED=1; }
+    CALL_BEFORE=1
+  else
+    if [ "${CALL_BEFORE}" = 1 ]; then
+      log "call ended"
+      if [ "${#vc[@]}" -ge 1 ] && ! su defaultuser -c "env ${PAENV} pactl list short sinks" 2>/dev/null | grep -q "bluez_sink.${vc[0]}"; then
+        [ "$(play_state)" = Playing ] && { mpris Pause; log "music paused: the car has no music output yet"; }
+        open_car_music "${vc[0]}" && check_routing
+      fi
+      if [ "${#vc[@]}" -ge 1 ] && [ "${PLAY_BEFORE_CALL}" = Playing ]; then
+        resume_after_call_car "${vc[0]}"
+      fi
+      if [ "${#vc[@]}" -eq 0 ] && [ "${PLAY_BEFORE_CALL}" = Playing ]; then
+        sleep 2
+        if [ "$(play_state)" = Playing ]; then restore_position
+        elif headset_output; then mpris Play; log "music resumed in the headset after the call"; restore_position
+        else log "no headset after the call: music stays paused"; fi
+      fi
+      CALL_MOVED=0; CALL_BEFORE=0
+    fi
+    # LAST_URL and LAST_POS stay those of the last moment the music was playing
+    PLAY_BEFORE=$(play_state)
+    [ "${PLAY_BEFORE}" = Playing ] && player_snapshot
+  fi
+  cancel_auto_play
+  check_routing
+  update_relay
+  if video_playing; then echo Gallery > "${LAST_PLAYER}"; elif app_stream Media | grep -q ' no$'; then echo Media > "${LAST_PLAYER}"; fi
+  device_volume
+  if [ "${#vc[@]}" -ge 2 ]; then
+    c=""; [ -s "${CHOICE}" ] && c=$(cat "${CHOICE}")
+    if [ -n "${c}" ] && printf '%s\n' "${vc[@]}" | grep -qx "${c}"; then
+      g="${c}"; log "manual choice: $(dev_name "${g}")"
+    else
+      res=$(for m in "${vc[@]}"; do echo "$(read_signal "${m}") ${m}"; done | sort -k1,1nr -k2,2n)
+      log "measures (rssi txpower mac): $(echo "${res}" | tr '\n' ';')"
+      l1=$(sed -n 1p <<<"${res}"); l2=$(sed -n 2p <<<"${res}")
+      read -r r1 t1 _ <<<"${l1}"; read -r r2 t2 _ <<<"${l2}"
+      if [ "${r2}" = -999 ] || { [ "${r1}" = "${r2}" ] && [ $((t2-t1)) -le "${NEAR_TX}" ]; }; then
+        [ "${NEAR_T0}" = 0 ] && NEAR_T0=${now}
+        if [ $((now-NEAR_T0)) -lt "${NEAR_MAX}" ]; then
+          if [ "${r2}" = -999 ]; then
+            log "measure failed (no reading for $(cut -d' ' -f3 <<<"${l2}")): measured again, nothing blocked yet"
+          else
+            log "signals too close (rssi ${r1}/${r2}, tx ${t1}/${t2}): measured again, nothing blocked yet"
+          fi
+        else
+          [ "${NOTIF_ID}" = 0 ] && notify_choice "${vc[@]}"
+        fi
+        g=""
+      else g=$(cut -d' ' -f3 <<<"${l1}"); NEAR_T0=0; log "kept: $(dev_name "${g}") (rssi ${r1} vs ${r2}, tx ${t1} vs ${t2})"; fi
+    fi
+    if [ -n "${g}" ] && [ "${IN_CALL}" = 0 ]; then close_notif; rm -f "${CHOICE}"; for m in "${vc[@]}"; do [ "${m}" != "${g}" ] && [ ! -e "${STATE_DIR}/${m}" ] && block_dev "${m}"; done; echo "${g}" > "${STATE_DIR}/kept"; fi
+  else
+    [ "${#vc[@]}" -lt 2 ] && { close_notif; NEAR_T0=0; }
+  fi
+  if [ "${#vc[@]}" -eq 0 ] && [ "${CAR_WAIT}" = 0 ] && [ "${CALL_BEFORE}" = 0 ] && [ "${IN_CALL}" = 0 ] && [ "${GONE_T0}" = 0 ] && [ "${HS_PLAY_UNTIL}" = 0 ] \
+     && [ -z "${!HS_SEEN[*]}" ] && [ ! -s "${HEADSETS}" ] && [ ! -s "${PAUSE_WANTED}" ] && [ "${NOTIF_ID}" = 0 ] && [ ! -s "${STATE_DIR}/kept" ] \
+     && ! bt_link && ! bt_link_hci; then
+    HSO=0; [ "${IDLE}" = 0 ] && { IDLE=1; log "no Bluetooth link: idle mode (check every 1 s, full loop only when a link appears)"; }
+    k=0
+    while :; do
+      sleep 1; k=$((k+1))
+      bt_link && break
+      unblock_due=0; printf -v now '%(%s)T' -1
+      for f in "${STATE_DIR}"/[0-9A-F][0-9A-F]_*; do [ -e "${f}" ] && [ "${now}" -ge "$(<"${f}")" ] && unblock_due=1; done
+      [ "${unblock_due}" = 1 ] && break
+      if [ $(( k % (SYSFS_OK ? 10 : 2) )) = 0 ] && bt_link_hci; then
+        [ "${SYSFS_OK}" = 1 ] && { SYSFS_OK=0; log "Bluetooth link seen by hcitool but not in sysfs: sysfs check unreliable"; }
+        break
+      fi
+    done
+  elif [ "${#vc[@]}" -eq 0 ] && [ "${CAR_WAIT}" = 0 ] && [ "${CALL_BEFORE}" = 0 ] && [ "${IN_CALL}" = 0 ] && [ "${GONE_T0}" = 0 ] && [ "${HS_PLAY_UNTIL}" = 0 ] \
+     && [ ! -s "${HEADSETS}" ] && [ ! -s "${PAUSE_WANTED}" ] && [ "${NOTIF_ID}" = 0 ] && [ ! -s "${STATE_DIR}/kept" ] && ! [[ "${HS_OFF[*]:-}" =~ [1-9] ]]; then
+    [ "${HSO}" = 1 ] || { HSO=1; IDLE=0; log "headset only: light mode (full loop every ${HSO_MAX} s or at once on an event)"; }
+    light_wait
+  elif car_steady; then
+    [ "${HSO}" = 2 ] || { HSO=2; IDLE=0; log "car ready, nothing pending: light mode (full loop every ${HSO_MAX} s or at once on an event)"; }
+    light_wait
+  else
+    [ "${IDLE}" = 1 ] && { IDLE=0; log "Bluetooth link or pending action: active mode (loop every 3 s)"; }
+    [ "${HSO}" != 0 ] && { HSO=0; log "light mode ended, action pending: active mode (loop every 3 s)"; }
+    sleep 3
+  fi
+done

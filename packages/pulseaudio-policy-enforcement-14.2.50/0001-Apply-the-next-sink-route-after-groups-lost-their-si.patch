@@ -1,0 +1,57 @@
+From 4bd07216e34fd8d546469ba9331c8b2a420353d9 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Sat, 5 Dec 2026 17:47:30 +0100
+Subject: [PATCH 1/3] Apply the next sink route after groups lost their sink
+
+When a Bluetooth A2DP sink was replaced by another one of the same type
+(headset switched off for a car kit, or the card profiles switched), the
+groups lost their sink, but the next routing decision named the same
+device type (bta2dp) and was considered identical, so the streams were
+left on the null sink: no sound in the car.
+
+Forget the current sink route when groups lose their sink, so that the
+next decision is applied.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/policy-group.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/policy-group.c b/src/policy-group.c
+index 095c56a..5dc4ebb 100644
+--- a/src/policy-group.c
++++ b/src/policy-group.c
+@@ -206,6 +206,7 @@ void pa_policy_groupset_unregister_sink(struct userdata *u, uint32_t sinkidx)
+     struct pa_policy_groupset *gset;
+     struct pa_policy_group    *group;
+     int                        i;
++    bool                       lost = false;
+ 
+     pa_assert(u);
+     pa_assert_se((gset = u->groups));
+@@ -220,11 +221,22 @@ void pa_policy_groupset_unregister_sink(struct userdata *u, uint32_t sinkidx)
+ 
+                 group->sink    = NULL;
+                 group->sinkidx = PA_IDXSET_INVALID;
++                lost = true;
+ 
+                 /* TODO: we should move the streams to somewhere */
+             }
+         }
+     }
++
++    /* bigbob.fun: groups lost their sink (e.g. a Bluetooth A2DP device was
++     * replaced by another one of the same type). Forget the current sink
++     * route, so that the next routing decision, even if it names the same
++     * device type (bta2dp), is applied and moves the streams to the new
++     * sink instead of leaving them on the null sink. */
++    if (lost && u->module && u->module->proplist) {
++        pa_log_info("groups lost their sink, next sink route will be applied");
++        pa_proplist_unset(u->module->proplist, "policy.sink_route.target");
++    }
+ }
+ 
+ void pa_policy_groupset_update_sinks(struct userdata *u)
+-- 
+2.50.1
+

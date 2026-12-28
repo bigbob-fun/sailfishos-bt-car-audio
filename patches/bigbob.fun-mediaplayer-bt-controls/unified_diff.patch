@@ -1,0 +1,61 @@
+--- a/usr/lib64/qt5/qml/com/jolla/mediaplayer/AudioPlayer.qml
++++ b/usr/lib64/qt5/qml/com/jolla/mediaplayer/AudioPlayer.qml
+@@ -457,13 +457,13 @@
+             title: audio.currentItem ? audio.currentItem.title : null
+             contributingArtist: audio.currentItem ? audio.currentItem.author : null
+             albumTitle: audio.currentItem ? audio.currentItem.album : null
+-            duration: audio.currentItem ? audio.currentItem.duration: null
++            duration: audio.currentItem ? audio.currentItem.duration * 1000 : null // bigbob.fun: milliseconds expected
+             artUrl: (audio.currentItem && albumArtProvider && (albumArtProvider.extracting || true)
+                      ? albumArtProvider.albumArt(audio.currentItem.album, audio.currentItem.author)
+                      : null)
+         }
+ 
+-        property var localMetadata: playerVisible ? player.metadata : null
++        property var localMetadata: player.metadata // bigbob.fun: also in the background
+ 
+         function emitSeeked() {
+             mprisPlayer.seeked(audio.position)
+@@ -473,7 +473,7 @@
+         canControl: true
+ 
+         canGoNext: {
+-            if (!active || !playerVisible) {
++            if (!active) { // bigbob.fun: also in the background
+                 return false
+             }
+             if ((audio.model.currentIndex + 1 >= audio.model.count) && (loopStatus != Mpris.LoopPlaylist)) {
+@@ -482,7 +482,7 @@
+             return true
+         }
+         canGoPrevious: {
+-            if (!active || !playerVisible) {
++            if (!active) { // bigbob.fun: also in the background
+                 return false
+             }
+ 
+@@ -569,6 +569,15 @@
+         supportedMimeTypes: ["audio/x-wav", "audio/mp4", "audio/mpeg", "audio/x-vorbis+ogg"]
+ 
+         metaData.fillFrom: _mprisPlayer.metaData
++        // bigbob.fun: BlueZ does not send position updates, a car stays frozen after a pause: the metadata are sent
++        // again when playback starts, then the real position (BlueZ goes back to 0 with the metadata)
++        property Timer _bbPosition: Timer { interval: 300; onTriggered: mprisPlayer.seeked(audio.position) }
++        onPlaybackStatusChanged: {
++            if (playbackStatus == Mpris.Playing && _mprisPlayer === mprisPlayerDefault) {
++                mprisPlayerDefault.metaData.useCount = (mprisPlayerDefault.metaData.useCount || 0) + 1
++                _bbPosition.restart()
++            }
++        }
+ 
+         // Mpris2 Player Interface
+         canControl: _mprisPlayer.canControl
+@@ -593,7 +602,7 @@
+         onStopRequested: _mprisPlayer.stopRequested()
+         onNextRequested: _mprisPlayer.nextRequested()
+         onPreviousRequested: _mprisPlayer.previousRequested()
+-        onSeekRequested: _mprisPlayer.seekRequested()
++        onSeekRequested: _mprisPlayer.seekRequested(offset)
+         onSetPositionRequested: _mprisPlayer.setPositionRequested(trackId, position)
+         onOpenUriRequested: _mprisPlayer.openUriRequested(url)
+         onLoopStatusRequested: _mprisPlayer.loopStatusRequested(loopStatus)

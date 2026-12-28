@@ -1,0 +1,16 @@
+{
+    "translation_catalog": "bigbob-car-audio",
+    "entries": [
+        {
+            "path": "system_settings/connectivity/bigbob_car_audio",
+            "type": "page",
+            "title": "Car audio",
+            "translation_id": "bigbob_car_audio-he-title",
+            "icon": "image://theme/icon-m-car",
+            "order": 710,
+            "params": {
+                "source": "/usr/share/jolla-settings/pages/bigbob-car-audio/CarAudioSettings.qml"
+            }
+        }
+    ]
+}

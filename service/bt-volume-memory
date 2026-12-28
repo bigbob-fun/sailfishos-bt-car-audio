@@ -1,0 +1,59 @@
+#!/bin/bash
+# bt-volume-memory (bigbob.fun): remembers the volume set on each Bluetooth audio device and gives it back.
+# Sailfish already keeps one volume per output route (speaker, wired, BT…: x-maemo-route-volumes). What it loses is the
+# device's OWN volume (AVRCP absolute volume = bluez MediaTransport1.Volume, 0-127, set with the headset/car buttons):
+# PulseAudio (droid backend, sink stays at 100 %) pushes 127/127 when it re-creates the A2DP sink (after a call…).
+# Event-driven, no polling: one dbus-monitor on the system bus.
+#   - Volume changed by the device itself (or anyone but PulseAudio) → saved in /var/lib/bt-car-audio/device-volume/<MAC>_<UUID>
+#   - Volume set by PulseAudio, or a new transport appears with another volume → saved volume put back at once
+#   - 0 is never saved nor put back: the last audible volume is kept (silent headset after a call, car that announces 0 at each connection)
+# Usage: bt-volume-memory monitor | status
+set -u
+DIR=${BT_VOLUME_DIR:-/var/lib/bt-car-audio/device-volume}; mkdir -p "${DIR}"
+log(){ echo "bt-volume-memory: $*"; }
+key_of(){ local p=$1 mac uuid; mac=$(grep -oE "dev_[0-9A-F_]+" <<< "${p}"); uuid=$(busctl get-property org.bluez "${p}" org.bluez.MediaTransport1 UUID 2>/dev/null | cut -d'"' -f2 | cut -c5-8); echo "${mac#dev_}_${uuid:-a2dp}"; }
+pa_name(){ busctl --system list 2>/dev/null | awk '$3=="pulseaudio" || $2 ~ /^[0-9]+$/ && $3=="pulseaudio"{print $1}' | grep '^:' | head -1; }
+restore(){ # path reason
+  local p=$1 k v cur; k=$(key_of "${p}"); [ -f "${DIR}/${k}" ] || return 0; v=$(cat "${DIR}/${k}"); [ "${v}" != 0 ] || return 0
+  cur=$(busctl get-property org.bluez "${p}" org.bluez.MediaTransport1 Volume 2>/dev/null | cut -d" " -f2)
+  [ -n "${cur}" ] && [ "${cur}" != "${v}" ] || return 0
+  OURS_P=${p}; OURS_V=${v}; OURS_T=${SECONDS}
+  busctl set-property org.bluez "${p}" org.bluez.MediaTransport1 Volume q "${v}" && log "${k}: ${cur} → ${v}/127 put back ($2)"
+}
+save(){ local p=$1 v=$2 k; k=$(key_of "${p}"); [ "${v}" = 0 ] && { log "${k}: 0/127 not saved, keeping $(cat "${DIR}/${k}" 2>/dev/null || echo none)"; return 0; }; [ "$(cat "${DIR}/${k}" 2>/dev/null)" = "${v}" ] && return 0; echo "${v}" > "${DIR}/${k}"; log "${k}: ${v}/127 saved"; }
+monitor(){
+  local l kind="" path="" sender="" isvol=0 PA; PA=$(pa_name); OURS_P=""; OURS_V=""; OURS_T=-99; declare -A PASET=()
+  log "start, saved: $(cd "${DIR}" && for f in *; do [ -f "$f" ] && printf '%s=%s ' "$f" "$(cat "$f")"; done)"
+  for p in $(busctl tree org.bluez 2>/dev/null | grep -oE "/org/bluez/hci[0-9]+/dev_[0-9A-F_]+(/sep[0-9]+)?/fd[0-9]+"); do restore "${p}" "start"; done
+  dbus-monitor --system \
+    "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.MediaTransport1'" \
+    "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'" \
+    "type='method_call',interface='org.freedesktop.DBus.Properties',member='Set',arg0='org.bluez.MediaTransport1'" 2>/dev/null |
+  while IFS= read -r l; do
+    case "${l}" in
+      "signal"*"member=PropertiesChanged"*) kind=changed; path=$(grep -oE "path=[^;]+" <<< "${l}" | cut -d= -f2); isvol=0 ;;
+      "signal"*"member=InterfacesAdded"*)   kind=added; path="" ;;
+      "method call"*"member=Set"*)          kind=set; path=$(grep -oE "path=[^;]+" <<< "${l}" | cut -d= -f2); sender=$(grep -oE "sender=[^ ]+" <<< "${l}" | cut -d= -f2); isvol=0 ;;
+      *'object path "'*/fd[0-9]*'"'*)       [ "${kind}" = added ] && { path=$(cut -d'"' -f2 <<< "${l}"); p2=${path}; ( sleep 1.5; restore "${p2}" "new transport" ) & } ;;
+      *'string "Volume"'*)                  isvol=1 ;;
+      *"uint16 "*)
+        [ "${isvol}" = 1 ] || continue; v=$(grep -oE "uint16 [0-9]+" <<< "${l}" | cut -d" " -f2); isvol=0
+        if [ "${kind}" = set ]; then
+          # PulseAudio gets another bus name each time it starts
+          [ "${sender}" = "${PA}" ] || PA=$(pa_name)
+          [ "${sender}" = "${PA}" ] && PASET[${path}]="${v}:${SECONDS}"
+        elif [ "${kind}" = changed ]; then
+          if [ "${path}" = "${OURS_P}" ] && [ "${v}" = "${OURS_V}" ] && [ $((SECONDS-OURS_T)) -le 3 ]; then continue; fi
+          ps=${PASET[${path}]:-}; if [ -n "${ps}" ] && [ "${ps%%:*}" = "${v}" ] && [ $((SECONDS-${ps##*:})) -le 3 ]; then
+            unset "PASET[${path}]"; restore "${path}" "set to ${v} by PulseAudio"
+          else save "${path}" "${v}"; fi
+        fi ;;
+    esac
+  done
+  log "dbus-monitor ended, exiting (systemd restarts us)"; exit 1
+}
+case "${1:-}" in
+  monitor) monitor ;;
+  status) for f in "${DIR}"/*; do [ -f "$f" ] && echo "$(basename "$f") = $(cat "$f")/127"; done ;;
+  *) echo "usage: $0 monitor|status"; exit 2 ;;
+esac

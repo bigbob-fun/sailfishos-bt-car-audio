@@ -1,0 +1,308 @@
+From 1a17ed23b2205cbe0e67399e1dbaedc6822a04ad Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Sat, 19 Dec 2026 15:59:37 +0100
+Subject: [PATCH 3/3] After a call, switch the card to A2DP before the music
+ plays
+
+After a call the policy routes the sink to bta2dp while the headset or
+car kit is still on its hands-free profile, and the device may take more
+than 10 s to switch back by itself. The media groups were uncorked at
+once, so the music restarted on the hands-free sink at call volume for a
+few seconds.
+
+When a bta2dp route has to wait, switch the Bluetooth cards to a2dp_sink
+right away and keep the routed media groups (route_audio + cork_stream)
+corked, 15 s at most. Release them 300 ms after the route is applied;
+streams being moved are skipped, they get their cork state when attached
+again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dbusif.c       | 110 +++++++++++++++++++++++++++++++++++++++++++--
+ src/policy-group.c |  71 ++++++++++++++++++++++-------
+ src/policy-group.h |   1 +
+ 3 files changed, 164 insertions(+), 18 deletions(-)
+
+diff --git a/src/dbusif.c b/src/dbusif.c
+index 22bb876..ddeeed0 100644
+--- a/src/dbusif.c
++++ b/src/dbusif.c
+@@ -8,6 +8,13 @@
+ #endif
+ #include <pulsecore/dbus-shared.h>
+ #include <pulsecore/core-util.h>
++#include <pulsecore/card.h>
++#include <pulsecore/idxset.h>
++#include <pulsecore/hashmap.h>
++#include <pulsecore/core-rtclock.h>
++#include <pulse/rtclock.h>
++#include <pulse/sample.h>
++#include <pulse/timeval.h>
+ #include <meego/shared-data.h>
+ #include <sailfishos/defines.h>
+ 
+@@ -292,8 +299,11 @@ static void pa_policy_free_dbusif(struct pa_policy_dbusif *dbusif,
+     pa_xfree(dbusif);
+ }
+ 
++static void hold_timers_free(struct userdata *u);
++
+ void pa_policy_dbusif_done(struct userdata *u)
+ {
++    hold_timers_free(u); /* bigbob.fun */
+     if (u) {
+         pa_policy_free_dbusif(u->dbusif, u);
+     }
+@@ -789,10 +799,99 @@ static void pending_route_set(const char *t, const char *m, const char *h)
+     pending_target = pa_xstrdup(t); pending_mode = pa_xstrdup(m); pending_hwid = pa_xstrdup(h);
+ }
+ 
+-static void pending_route_clear(void)
++/* bigbob.fun: the routed media groups are held corked while a route waits
++ * (see pa_policy_group_hold_routed()), at most HOLD_MAX_USEC: if the sink
++ * never comes (device without A2DP, gone…) the music plays where it is. */
++#define HOLD_MAX_USEC (15 * PA_USEC_PER_SEC)
++static pa_time_event *hold_timer;
++
++static void hold_stop(struct userdata *u)
++{
++    if (hold_timer) {
++        u->core->mainloop->time_free(hold_timer);
++        hold_timer = NULL;
++    }
++    pa_policy_group_hold_routed(u, false);
++}
++
++static void hold_timeout_cb(pa_mainloop_api *a, pa_time_event *e, const struct timeval *t, void *userdata)
++{
++    struct userdata *u = userdata;
++
++    pa_log_info("no sink for route target %s after %d s, routed media groups released",
++                pending_target ? pending_target : "?", (int) (HOLD_MAX_USEC / PA_USEC_PER_SEC));
++    hold_stop(u);
++}
++
++static pa_time_event *release_timer;
++
++static void release_cb(pa_mainloop_api *a, pa_time_event *e, const struct timeval *t, void *userdata)
++{
++    struct userdata *u = userdata;
++
++    u->core->mainloop->time_free(release_timer);
++    release_timer = NULL;
++    if (!pending_target) /* nothing waits again in between */
++        pa_policy_group_hold_routed(u, false);
++}
++
++/* release once the streams are attached to their new sink */
++static void hold_release_later(struct userdata *u)
++{
++    if (hold_timer) {
++        u->core->mainloop->time_free(hold_timer);
++        hold_timer = NULL;
++    }
++    if (!release_timer)
++        release_timer = pa_core_rttime_new(u->core, pa_rtclock_now() + 300 * PA_USEC_PER_MSEC, release_cb, u);
++}
++
++static void hold_timers_free(struct userdata *u)
++{
++    if (hold_timer)
++        u->core->mainloop->time_free(hold_timer);
++    if (release_timer)
++        u->core->mainloop->time_free(release_timer);
++    hold_timer = release_timer = NULL;
++}
++
++/* bigbob.fun: the music sink of a Bluetooth device comes back only when its
++ * card leaves the hands-free profile; the headset itself may take >10 s to do
++ * it after a call. Switch it ourselves right away, as the route asks for it. */
++static void bt_cards_to_a2dp(struct userdata *u)
++{
++    pa_card *card;
++    pa_card_profile *prof;
++    const char *bus;
++    uint32_t idx;
++
++    PA_IDXSET_FOREACH(card, u->core->cards, idx) {
++        bus = pa_proplist_gets(card->proplist, PA_PROP_DEVICE_BUS);
++        if (!bus || !pa_streq(bus, "bluetooth"))
++            continue;
++        if (!(prof = pa_hashmap_get(card->profiles, "a2dp_sink")) || card->active_profile == prof)
++            continue;
++        if (prof->available == PA_AVAILABLE_NO)
++            continue;
++        pa_log_info("card %s: %s -> a2dp_sink for the waiting music route", card->name,
++                    card->active_profile ? card->active_profile->name : "?");
++        if (pa_card_set_profile(card, prof, false) < 0)
++            pa_log_warn("card %s: can't switch to a2dp_sink", card->name);
++    }
++}
++
++static void hold_start(struct userdata *u)
++{
++    if (!hold_timer)
++        hold_timer = pa_core_rttime_new(u->core, pa_rtclock_now() + HOLD_MAX_USEC, hold_timeout_cb, u);
++    pa_policy_group_hold_routed(u, true);
++}
++
++static void pending_route_clear(struct userdata *u)
+ {
+     pa_xfree(pending_target); pa_xfree(pending_mode); pa_xfree(pending_hwid);
+     pending_target = pending_mode = pending_hwid = NULL;
++    hold_release_later(u);
+ }
+ 
+ void pa_policy_dbusif_apply_pending_route(struct userdata *u)
+@@ -835,7 +934,7 @@ void pa_policy_dbusif_apply_pending_route(struct userdata *u)
+         pa_policy_group_move_to(u, NULL, pa_policy_route_to_source, st, sm ? sm : "", sh ? sh : "");
+ 
+     pa_policy_group_assert_moving(u);
+-    pending_route_clear();
++    pending_route_clear(u);
+     pa_sink_ext_pending_run(u, port_changes_done_cb);
+ }
+ 
+@@ -931,6 +1030,11 @@ static int audio_route_parser(struct userdata *u, DBusMessageIter *actit)
+             !pa_policy_group_has_sink_for_type(u, decisions[i].target)) {
+             pa_log_info("no sink for route target %s yet, route not applied", decisions[i].target);
+             pending_route_set(decisions[i].target, decisions[i].mode, decisions[i].hwid);
++            if (!strncmp(decisions[i].target, "bt", 2)) {
++                hold_start(u); /* a Bluetooth sink is on its way (profile switch) */
++                if (!strcmp(decisions[i].target, "bta2dp"))
++                    bt_cards_to_a2dp(u);
++            }
+             if (sink_route_changed)
+                 pa_sink_ext_pending_run(u, port_changes_done_cb); /* end the volume sync started above */
+             return true;
+@@ -1018,7 +1122,7 @@ static int audio_route_parser(struct userdata *u, DBusMessageIter *actit)
+         result = false;
+     }
+ 
+-    pending_route_clear(); /* bigbob.fun: a route was applied, nothing waits any more */
++    pending_route_clear(u); /* bigbob.fun: a route was applied, nothing waits any more */
+ 
+     if (sink_route_changed)
+         pa_sink_ext_pending_run(u, port_changes_done_cb);
+diff --git a/src/policy-group.c b/src/policy-group.c
+index 757d5b1..8f3b8a3 100644
+--- a/src/policy-group.c
++++ b/src/policy-group.c
+@@ -51,6 +51,7 @@ static int volset_group(struct userdata *, struct pa_policy_group *,
+ static int mute_group_by_route(struct userdata *u, struct pa_policy_group *, int);
+ static int mute_group_locally(struct userdata *, struct pa_policy_group *,int);
+ static int cork_group(struct userdata *u, struct pa_policy_group *, int);
++static int effective_cork(struct pa_policy_group *);
+ 
+ static struct pa_policy_group *group_scan(struct pa_policy_groupset *,
+                                           struct cursor *);
+@@ -633,8 +634,8 @@ void pa_policy_group_insert_sink_input(struct userdata      *u,
+ 
+ 
+             if (group->flags & PA_POLICY_GROUP_FLAG_CORK_STREAM) {
+-                if (pa_sink_input_ext_cork(u, si, group->corked))
+-                    pa_log_debug("stream '%s'/'%s' %scorked", group->name, sinp_name, group->corked ? "" : "un");
++                if (pa_sink_input_ext_cork(u, si, effective_cork(group)))
++                    pa_log_debug("stream '%s'/'%s' %scorked", group->name, sinp_name, effective_cork(group) ? "" : "un");
+             }
+ 
+             if (local_mute) {
+@@ -1538,30 +1539,70 @@ static int mute_group_locally(struct userdata        *u,
+ }
+ 
+ 
+-static int cork_group(struct userdata *u, struct pa_policy_group *group, int corked)
++/* bigbob.fun: while a sink route waits for its sink (e.g. after a call the
++ * headset is still on its hands-free profile and its A2DP sink is not back
++ * yet), the routed media groups (player, othermedia, game…) are held corked,
++ * so the music does not restart on the hands-free sink at call volume. The
++ * corked state asked by the policy is kept in group->corked and applied as
++ * soon as the hold ends. */
++static bool hold_routed;
++
++static int effective_cork(struct pa_policy_group *group)
++{
++    return group->corked ||
++           (hold_routed && (group->flags & PA_POLICY_GROUP_FLAG_ROUTE_AUDIO));
++}
++
++static void apply_cork(struct userdata *u, struct pa_policy_group *group)
+ {
+     struct pa_sink_input_list *sl;
+     struct pa_sink_input *sinp;
+-    bool changed;
++    int corked = effective_cork(group);
++
++    for (sl = group->sinpls;    sl;   sl = sl->next) {
++        sinp = sl->sink_input;
++
++        /* a stream being moved has no sink: it gets its cork state when
++         * it is attached again (see the move code above) */
++        if (!sinp->sink)
++            continue;
++
++        if (pa_sink_input_ext_cork(u, sinp, corked))
++            pa_log_debug("sink input '%s' %s",
++                         pa_sink_input_ext_get_name(sinp),
++                         corked ? "corked" : "uncorked");
++    }
++}
++
++void pa_policy_group_hold_routed(struct userdata *u, bool hold)
++{
++    struct pa_policy_group *group;
++    void *cursor = NULL;
++
++    pa_assert(u);
++
++    if (hold_routed == hold)
++        return;
+ 
++    hold_routed = hold;
++    pa_log_info("routed media groups %s", hold ? "held corked until their sink appears" : "released");
+ 
++    while ((group = group_scan(u->groups, &cursor)) != NULL) {
++        if ((group->flags & PA_POLICY_GROUP_FLAG_ROUTE_AUDIO) &&
++            (group->flags & PA_POLICY_GROUP_FLAG_CORK_STREAM))
++            apply_cork(u, group);
++    }
++}
++
++static int cork_group(struct userdata *u, struct pa_policy_group *group, int corked)
++{
+     if (corked == group->corked) {
+         pa_log_debug("group '%s' is already %s", group->name,
+                      corked ? "corked" : "uncorked");
+     }
+     else {
+         group->corked = corked;
+-
+-        for (sl = group->sinpls;    sl;   sl = sl->next) {
+-            sinp = sl->sink_input;
+-
+-            changed = pa_sink_input_ext_cork(u, sinp, corked);
+-
+-            if (changed)
+-                pa_log_debug("sink input '%s' %s",
+-                             pa_sink_input_ext_get_name(sinp),
+-                             corked ? "corked" : "uncorked");
+-        }
++        apply_cork(u, group);
+     }
+ 
+     return 0;
+diff --git a/src/policy-group.h b/src/policy-group.h
+index fc96055..87ea76e 100644
+--- a/src/policy-group.h
++++ b/src/policy-group.h
+@@ -122,6 +122,7 @@ bool pa_policy_group_has_sink_for_type(struct userdata *u, const char *type);
+ int  pa_policy_group_start_move_all(struct userdata *u);
+ void pa_policy_group_assert_moving(struct userdata *u);
+ int  pa_policy_group_cork(struct userdata *u, const char *, int);
++void pa_policy_group_hold_routed(struct userdata *u, bool hold);
+ int  pa_policy_group_volume_limit(struct userdata *, const char *, uint32_t);
+ 
+ pa_sink *pa_policy_group_find_sink(struct userdata *u, struct pa_policy_group *group);
+-- 
+2.50.1
+

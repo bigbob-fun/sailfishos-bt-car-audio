@@ -1,0 +1,61 @@
+From a4dfac038dd77c4b57c301164084fdd13eccc47d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?St=C3=A9phane=20COLIN?= <bigbob.fun@gmail.com>
+Date: Wed, 2 Dec 2026 19:23:25 +0100
+Subject: [PATCH 4/5] [bluez5] Select a2dp_sink when the remote device opens
+ A2DP itself
+
+A transport whose path has no /sepN element was configured by the remote
+device: a headset switched on again, or a car kit that closes the stream
+set up by the phone right after the connection and opens its own one a
+few seconds later. The routing policy does not react to these, so the
+card stayed off and audio kept playing on the phone.
+
+When such an A2DP sink transport becomes idle while the card is off,
+switch the card to a2dp_sink (at most 3 times per connection), and log
+it as a warning so that it shows up in the journal.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/modules/bluetooth/module-bluez5-device.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/src/modules/bluetooth/module-bluez5-device.c b/src/modules/bluetooth/module-bluez5-device.c
+index 380f7386c..aa60312f3 100644
+--- a/src/modules/bluetooth/module-bluez5-device.c
++++ b/src/modules/bluetooth/module-bluez5-device.c
+@@ -24,6 +24,7 @@
+ #endif
+ 
+ #include <errno.h>
++#include <string.h>
+ 
+ #include <arpa/inet.h>
+ 
+@@ -2523,7 +2524,12 @@ static pa_hook_result_t transport_state_changed_cb(pa_bluetooth_discovery *y, pa
+         }
+     }
+ 
+-    if (u->a2dp_reselect && t->device == u->device &&
++    /* SFOS: a transport without a "/sepN" element in its path was configured
++     * by the remote device (a headset switched on again, a car kit that
++     * closes the stream set up by the phone and opens its own one). The
++     * routing policy does not react to it, so select the profile here. */
++    if (t->device == u->device &&
++        (u->a2dp_reselect || (t->path && !strstr(t->path, "/sep"))) &&
+         t->profile == PA_BLUETOOTH_PROFILE_A2DP_SINK &&
+         t->state == PA_BLUETOOTH_TRANSPORT_STATE_IDLE &&
+         !u->transport && u->profile == PA_BLUETOOTH_PROFILE_OFF) {
+@@ -2532,8 +2538,8 @@ static pa_hook_result_t transport_state_changed_cb(pa_bluetooth_discovery *y, pa
+         u->a2dp_reselect = false;
+         if (cp && u->a2dp_reselect_count < 3) {
+             u->a2dp_reselect_count++;
+-            pa_log_info("A2DP reopened by the remote device, switching card %s back to a2dp_sink (%u/3)",
+-                        u->card->name, u->a2dp_reselect_count);
++            pa_log_warn("A2DP transport %s opened by the remote device, switching card %s to a2dp_sink (%u/3)",
++                        t->path, u->card->name, u->a2dp_reselect_count);
+             pa_card_set_profile(u->card, cp, false);
+         }
+     }
+-- 
+2.50.1
+

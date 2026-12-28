@@ -1,0 +1,252 @@
+#!/usr/bin/python3 -I
+# gallery-bt-relay (bigbob.fun): the ONLY player announced to BlueZ during a video, while bt-car-audio has stopped
+# mpris-proxy (some cars follow the first player announced and mute the sound of the others). In a car it stays that one
+# player until the car leaves and follows the application that plays: Gallery or the Media player.
+# Bluetooth commands go to this application, its state goes to BlueZ. Runs as defaultuser.
+import os, time
+import dbus, dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+P = "org.mpris.MediaPlayer2.Player"
+PROPS = "org.freedesktop.DBus.Properties"
+MPRIS = "/org/mpris/MediaPlayer2"
+PATH = "/bigbob/gallery"
+GALLERY = "org.mpris.MediaPlayer2.jolla-gallery"
+MEDIA = "org.mpris.MediaPlayer2.jolla-mediaplayer"
+# No Position here: sent again at each change, it blinks on the screen of some cars. It is read live, or sent by Seeked.
+KEPT = {"PlaybackStatus", "Metadata", "Rate", "MinimumRate", "MaximumRate", "CanGoNext",
+        "CanGoPrevious", "CanPlay", "CanPause", "CanSeek", "CanControl", "LoopStatus", "Shuffle"}
+
+# Written by bt-car-audio: last player with sound, car connected, time of the last headset connection
+LAST_PLAYER = "/run/bt-car-audio-last-player"
+CAR_HERE = "/run/bt-car-audio-active"
+HEADSET_SINCE = "/run/bt-car-audio-headset-connected"
+AUTO_PLAY = 10   # seconds: a PLAY this close to the connection is sent by the headset itself, not by its button
+
+DBusGMainLoop(set_as_default=True)
+sysbus = dbus.SystemBus()
+sesbus = dbus.SessionBus()
+
+
+def log(m):
+    print("gallery-bt-relay: " + m, flush=True)
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def get(name, prop):
+    return sesbus.get_object(name, MPRIS).Get(P, prop, dbus_interface=PROPS)
+
+
+class Player(dbus.service.Object):
+    def __init__(self):
+        super().__init__(sysbus, PATH)
+        self.name = None
+        self.shifted = False
+        self.connected_at = 0
+        self.props = {"PlaybackStatus": dbus.String("Stopped"), "CanControl": dbus.Boolean(True)}
+
+    # --- state of the application followed
+    def find_player(self):
+        # the one that plays (Gallery first), else the one followed so far, else the last one with sound
+        names = [str(n) for n in sesbus.list_names()]
+        gallery = [n for n in names if n.startswith(GALLERY)]
+        media = [n for n in names if n.startswith(MEDIA)]
+        for n in gallery + media:
+            try:
+                if get(n, "PlaybackStatus") == "Playing":
+                    return n
+            except dbus.DBusException:
+                pass
+        if self.name in gallery + media:
+            return self.name
+        if media and read(LAST_PLAYER) == "Media":
+            return media[0]
+        return (gallery + media or [None])[0]
+
+    def video(self):
+        return bool(self.name) and self.name.startswith(GALLERY)
+
+    def refresh(self):
+        n = self.find_player()
+        if n != self.name:
+            log("player followed: %s" % n)
+            self.name = n
+        if not n:
+            new = {"PlaybackStatus": dbus.String("Stopped")}
+        else:
+            try:
+                everything = sesbus.get_object(n, MPRIS).GetAll(P, dbus_interface=PROPS)
+                new = {k: v for k, v in everything.items() if k in KEPT}
+            except dbus.DBusException as e:
+                log("cannot read: %s" % e)
+                return True
+            md = dict(new.get("Metadata", {}))
+            if self.video():   # a car can show "Unknown" for an empty artist or album
+                if not md.get("xesam:artist"):
+                    md["xesam:artist"] = dbus.Array([dbus.String("Video")], signature="s")
+                if not md.get("xesam:album"):
+                    md["xesam:album"] = dbus.String("Gallery")
+            new["Metadata"] = dbus.Dictionary(md, signature="sv")
+        changed = {k: v for k, v in new.items() if self.props.get(k) != v}
+        if "PlaybackStatus" in changed:
+            log("state sent to BlueZ: %s" % changed["PlaybackStatus"])
+        if "Metadata" in changed:
+            m2 = changed["Metadata"]
+            log("metadata sent: title=%r artist=%r album=%r length=%r keys=%s" % (
+                str(m2.get("xesam:title", "")), [str(a) for a in m2.get("xesam:artist", [])],
+                str(m2.get("xesam:album", "")), m2.get("mpris:length"), sorted(str(k) for k in m2.keys())))
+        self.props.update(new)
+        if changed:
+            self.PropertiesChanged(P, dbus.Dictionary(changed, signature="sv"), dbus.Array([], signature="s"))
+        if "PlaybackStatus" in changed or "Metadata" in changed:
+            GLib.timeout_add(300, self.send_position)
+        return True
+
+    def position(self):   # microseconds, read live
+        try:
+            return dbus.Int64(get(self.name, "Position") if self.name else 0)
+        except dbus.DBusException:
+            return dbus.Int64(0)
+
+    def send_position(self):
+        self.Seeked(self.position())
+        return False
+
+    # --- commands received from BlueZ (car, headset)
+    # Some headsets choose Play or Pause from their own memory, not from the state announced: their button then sends Play
+    # while the video plays. The real state decides, except in a car and right after the connection.
+    def button(self, asked):
+        if not self.video():
+            return asked
+        try:
+            state = str(get(self.name, "PlaybackStatus"))
+        except dbus.DBusException:
+            return asked
+        try:
+            since = float(read(HEADSET_SINCE) or 0)
+        except ValueError:
+            since = 0
+        if os.path.exists(CAR_HERE) or time.time() - max(since, self.connected_at) < AUTO_PLAY:
+            self.shifted = False
+            return asked
+        if asked == "Play" and state == "Playing":
+            self.shifted = True
+            return "Pause"
+        if asked == "Pause" and state == "Paused" and self.shifted:
+            return "Play"
+        self.shifted = False
+        return asked
+
+    def forward(self, method, *args, received=None):
+        log("Bluetooth command %s -> %s %s (%s)" % (received or method, "Gallery" if self.video() else "Media player",
+                                                    method, self.name))
+        if self.name:
+            sesbus.get_object(self.name, MPRIS).get_dbus_method(method, P)(*args,
+                reply_handler=lambda *a: None, error_handler=lambda e: log("%s failed: %s" % (method, e)))
+        GLib.timeout_add(700, lambda: self.refresh() and False)
+
+    def music_only(self, method, *args):
+        if self.video():
+            log("Bluetooth command %s ignored (video)" % method)
+        else:
+            self.forward(method, *args)
+
+    @dbus.service.method(P)
+    def Play(self): self.forward(self.button("Play"), received="Play")
+    @dbus.service.method(P)
+    def Pause(self): self.forward(self.button("Pause"), received="Pause")
+    @dbus.service.method(P)
+    def PlayPause(self): self.forward("PlayPause")
+    @dbus.service.method(P)
+    def Stop(self): self.forward("Stop")
+    @dbus.service.method(P)
+    def Next(self): self.music_only("Next")
+    @dbus.service.method(P)
+    def Previous(self): self.music_only("Previous")
+    @dbus.service.method(P, in_signature="x")
+    def Seek(self, x): self.music_only("Seek", x)
+    @dbus.service.method(P, in_signature="ox")
+    def SetPosition(self, o, x): self.music_only("SetPosition", o, x)
+
+    @dbus.service.method(PROPS, in_signature="ss", out_signature="v")
+    def Get(self, i, k): return self.position() if k == "Position" else self.props.get(k, dbus.String(""))
+    @dbus.service.method(PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, i): return dbus.Dictionary(dict(self.props, Position=self.position()), signature="sv")
+    @dbus.service.method(PROPS, in_signature="ssv")
+    def Set(self, i, k, v): log("Set %s ignored" % k)
+    @dbus.service.signal(PROPS, signature="sa{sv}as")
+    def PropertiesChanged(self, i, changed, inv): pass
+    @dbus.service.signal(P, signature="x")
+    def Seeked(self, x): pass
+
+
+player = Player()
+registered = set()
+
+
+def register():
+    om = sysbus.get_object("org.bluez", "/").GetManagedObjects(dbus_interface="org.freedesktop.DBus.ObjectManager")
+    for path, ifaces in om.items():
+        if "org.bluez.Media1" in ifaces and path not in registered:
+            try:
+                sysbus.get_object("org.bluez", path).RegisterPlayer(dbus.ObjectPath(PATH),
+                    dbus.Dictionary(player.props, signature="sv"), dbus_interface="org.bluez.Media1")
+                registered.add(path)
+                log("only this player announced to BlueZ (%s)" % path)
+            except dbus.DBusException as e:
+                log("registration refused on %s: %s" % (path, e))
+    return False
+
+
+def on_session_change(interface, changed, inv, path=None, sender=None):
+    if interface == P:
+        player.refresh()
+
+
+def on_seeked(x, sender=None):   # only from the application followed
+    try:
+        if player.name and sender == sesbus.get_name_owner(player.name):
+            player.Seeked(dbus.Int64(x))
+    except dbus.DBusException:
+        pass
+
+
+def on_new_adapter(path, ifaces):
+    if "org.bluez.Media1" in ifaces:
+        registered.discard(str(path))
+        GLib.timeout_add(1500, register)
+
+
+def on_device_change(interface, changed, inv):
+    if interface == "org.bluez.Device1" and changed.get("Connected"):
+        player.connected_at = time.time()
+
+
+def refresh_once():
+    player.refresh()
+    return False
+
+
+def on_name_change(name, old, new_owner):
+    if str(name).startswith((GALLERY, MEDIA)):
+        GLib.timeout_add(500, refresh_once)
+
+
+player.refresh()
+sesbus.add_signal_receiver(on_session_change, "PropertiesChanged", PROPS, path=MPRIS,
+                           path_keyword="path", sender_keyword="sender")
+sesbus.add_signal_receiver(on_seeked, "Seeked", P, path=MPRIS, sender_keyword="sender")
+sesbus.add_signal_receiver(on_name_change, "NameOwnerChanged", "org.freedesktop.DBus")
+sysbus.add_signal_receiver(on_device_change, "PropertiesChanged", PROPS, "org.bluez")
+sysbus.add_signal_receiver(on_new_adapter, "InterfacesAdded", "org.freedesktop.DBus.ObjectManager", "org.bluez")
+register()
+GLib.timeout_add_seconds(5, player.refresh)   # safety net: the bus name of Gallery changes with each video
+GLib.MainLoop().run()

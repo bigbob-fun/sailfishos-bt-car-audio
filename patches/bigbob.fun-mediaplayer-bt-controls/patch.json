@@ -1,0 +1,12 @@
+{
+  "name": "bigbob.fun-mediaplayer-bt-controls",
+  "display_name": "Media player: Bluetooth controls in the background (bigbob.fun)",
+  "description": "Car kits and headsets: Next, Previous and seek work when the Media player is in the background, right track length and position on the car screen.",
+  "category": "other",
+  "author": "bigbob",
+  "version": "1.0.0",
+  "compatible": [
+    "5.2.0.22",
+    "5.2.0.23"
+  ]
+}
