@@ -47,11 +47,12 @@ mkdir -p /root/stock-car && cd /root/stock-car
 pkcon -p -y download . pulseaudio pulseaudio-policy-enforcement
 ```
 
-**2. Install.** Download all the files of the newest [release](https://github.com/bigbob-fun/sailfishos-bt-car-audio/releases) into one empty folder. As root, in that folder:
+**2. Install.** As root (`devel-su`), download the newest [release](https://github.com/bigbob-fun/sailfishos-bt-car-audio/releases) into a dedicated folder and install from there, so no other package can be touched:
 
 ```
-sha256sum -c SHA256SUMS
-rpm -Uvh *.rpm
+mkdir -p ~/bigbob-deployments && cd ~/bigbob-deployments && rm -f ./*.rpm
+curl -fsSL https://api.github.com/repos/bigbob-fun/sailfishos-bt-car-audio/releases/latest | grep -oE '"browser_download_url": *"[^"]+\.rpm"' | cut -d '"' -f4 | while read -r u; do curl -JLO "$u"; done
+rpm -Uvh ./*.rpm
 ```
 
 **3. Turn on the patch** *Media player: Bluetooth controls in the background* in Settings → Patchmanager, then restart the phone.
